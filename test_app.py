@@ -1,0 +1,36 @@
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from app import app
+from planner import plan
+
+
+def test_flow(tmp_path, monkeypatch):
+    monkeypatch.setenv("ECHO_DATA", str(tmp_path))
+    with TestClient(app) as c:
+        def send(text, key=None):
+            return c.post("/api/run", json={"text": text, "id": key or str(uuid4())})
+
+        key = str(uuid4())
+        with ThreadPoolExecutor(8) as pool:
+            assert all(r.status_code == 200 for r in pool.map(lambda _: send("添加待办 对账", key), range(12)))
+        assert send("记录 其他", key).status_code == 409
+        assert send("查看待办").json()["ids"] == [key]
+        assert c.put("/api/items/" + key, json={"done": True}).is_success
+        assert send("查看待办").json()["ids"] == []
+        assert send("明天上午9点提醒我发方案").is_success
+        assert send("提醒我").status_code == 422
+        assert len(send("搜索 方案").json()["ids"]) == 1
+        with ThreadPoolExecutor(8) as pool:
+            codes = list(pool.map(lambda i: send(f"记录 第{i}次").status_code, range(24)))
+        assert codes.count(200) == 8 and codes.count(429) == 16
+        assert c.get("/api/state").json()["left"] == 0
+        assert send("搜索 对账").is_success
+
+
+def test_planner():
+    assert plan("我还有什么没做")[0] == "get_todos"
+    assert plan("记录 明天提醒我")[0] == "note"
+    assert plan("明天下午3点半提醒我开会")[2].hour == 15
