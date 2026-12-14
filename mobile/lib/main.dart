@@ -1,3 +1,5 @@
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:file_picker/file_picker.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -18,6 +20,9 @@ class Desk extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
+    locale: const Locale('zh', 'CN'),
+    supportedLocales: const [Locale('zh', 'CN')],
+    localizationsDelegates: GlobalMaterialLocalizations.delegates,
     title: '回响笔记',
     theme: ThemeData(
       colorScheme: ColorScheme.fromSeed(seedColor: green, primary: green),
@@ -87,7 +92,74 @@ class _HomeState extends State<Home> {
   List entries = [], clips = [];
   int? left;
   bool recording = false, paused = false, busy = false, changing = false;
+  Map? minutes;
   int elapsed = 0;
+  String kind = 'note';
+  DateTime? dueAt;
+  static const endings = [
+    '.mp3',
+    '.wav',
+    '.m4a',
+    '.aac',
+    '.flac',
+    '.ogg',
+    '.webm',
+  ];
+  Future<void> importAudio() async {
+    if (busy || recording) return;
+    try {
+      final picked = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: endings.map((e) => e.substring(1)).toList(),
+      );
+      if (picked == null) return;
+      final f = picked.files.single;
+      if (f.size > 104857600 || f.size == 0) {
+        message('请选择小于 100 MB 的音频文件');
+        return;
+      }
+      final ext = '.${f.extension?.toLowerCase()}';
+      if (f.path == null || !endings.contains(ext)) {
+        message('请选择音频文件');
+        return;
+      }
+      final dir = await getApplicationDocumentsDirectory();
+      final name = f.name.replaceAll(RegExp(r'[/\\:]'), '_');
+      final dest = '${dir.path}/${DateTime.now().millisecondsSinceEpoch}_$name';
+      await File(f.path!).copy(dest);
+      await scan();
+      if (mounted) setState(() => page = 2);
+      message('已导入，可以播放或转成文字');
+    } catch (_) {
+      message('导入失败，请重新选择音频');
+    }
+  }
+
+  Future<void> chooseTime() async {
+    final now = DateTime.now();
+    final initial = dueAt != null && dueAt!.isAfter(now)
+        ? dueAt!
+        : now.add(const Duration(hours: 1));
+    final d = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: now,
+      lastDate: DateTime(now.year + 5),
+    );
+    if (!mounted || d == null) return;
+    final t = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(initial),
+    );
+    if (!mounted || t == null) return;
+    final value = DateTime(d.year, d.month, d.day, t.hour, t.minute);
+    if (!value.isAfter(DateTime.now())) {
+      message('请选择未来的时间');
+      return;
+    }
+    setState(() => dueAt = value);
+  }
+
   late Timer timer;
   @override
   void initState() {
@@ -141,7 +213,7 @@ class _HomeState extends State<Home> {
   void failure(Object e) => message(
     e.runtimeType == Exception('').runtimeType
         ? e.toString().replaceFirst('Exception: ', '')
-        : '无法连接服务，请检查本机连接',
+        : '暂时连不上，请稍后再试',
   );
   Future<void> scan() async {
     final dir = await getApplicationDocumentsDirectory();
@@ -149,7 +221,7 @@ class _HomeState extends State<Home> {
         dir
             .listSync()
             .whereType<File>()
-            .where((f) => f.path.endsWith('.wav'))
+            .where((f) => endings.any(f.path.toLowerCase().endsWith))
             .toList()
           ..sort((a, b) => b.path.compareTo(a.path));
     if (mounted) setState(() => clips = files);
@@ -163,6 +235,7 @@ class _HomeState extends State<Home> {
         await recorder.stop();
         setState(() {
           recording = false;
+          elapsed = 0;
           paused = false;
         });
         await scan();
@@ -197,9 +270,10 @@ class _HomeState extends State<Home> {
     }
   }
 
-  void fill(String s) {
+  void fill(String s, [String type = "note"]) {
     setState(() {
       page = 0;
+      kind = type;
       input.text = s;
       status = '';
     });
@@ -207,15 +281,30 @@ class _HomeState extends State<Home> {
 
   Future<void> submit() async {
     final text = input.text.trim();
-    if (text.isEmpty || busy) return;
+    if (busy) return;
+    if (text.isEmpty) {
+      message('先写点内容吧');
+      return;
+    }
+    if (kind == 'create_reminder' &&
+        (dueAt == null || !dueAt!.isAfter(DateTime.now()))) {
+      await chooseTime();
+      return;
+    }
+    final payload = {
+      'text': text,
+      'kind': kind,
+      if (kind == 'create_reminder') 'when': dueAt!.toUtc().toIso8601String(),
+    };
+    final key = jsonEncode(payload);
     FocusScope.of(context).unfocus();
     setState(() => busy = true);
-    if (last != text) {
+    if (last != key) {
       requestId = const Uuid().v4();
-      last = text;
+      last = key;
     }
     try {
-      final data = await api('run', body: {'text': text, 'id': requestId});
+      final data = await api('run', body: {...payload, 'id': requestId});
       await refresh();
       if (!mounted) return;
       final tool = data['tool'];
@@ -224,7 +313,9 @@ class _HomeState extends State<Home> {
         last = '';
         category = tool == 'get_todos' ? '待办' : '全部';
         search.text = tool == 'search_notes' ? data['body'] : '';
-        status = '${labels[tool] ?? "查询"} · $tool · ${data["ids"].length} 条';
+        status = '${labels[tool]}已保存';
+        kind = 'note';
+        dueAt = null;
         if (labels[tool] == null) page = 1;
       });
     } catch (e) {
@@ -255,11 +346,18 @@ class _HomeState extends State<Home> {
       false;
   Future<void> organize([File? file]) async {
     if (busy) return;
+    if (file == null && task.isEmpty && input.text.trim().isEmpty) {
+      message('先写下会议内容，或导入录音转成文字');
+      return;
+    }
+    if (file != null &&
+        input.text.trim().isNotEmpty &&
+        !await confirm('替换当前草稿？', '转出的文字将替换还没保存的内容。')) {
+      return;
+    }
     if (task.isEmpty &&
-        !await confirm(
-          '整理会议内容',
-          file == null ? '将输入内容发送至阿里云，可能产生费用。' : '在 Mac 本机转写并填入速记，原录音保留在手机。',
-        )) {
+        file == null &&
+        !await confirm('整理会议内容', '只将这段文字发给阿里云生成摘要和待办，可能产生费用。')) {
       return;
     }
     setState(() => busy = true);
@@ -267,7 +365,7 @@ class _HomeState extends State<Home> {
       Map data = task.isEmpty
           ? await api(
               file == null ? 'organize' : 'audio',
-              body: {'text': input.text.trim()},
+              body: {'text': input.text.trim(), 'text_only': true},
               file: file,
             )
           : {'task': task};
@@ -287,38 +385,43 @@ class _HomeState extends State<Home> {
       }
       task = '';
       if (!mounted) return;
-      await showModalBottomSheet(
-        context: context,
-        showDragHandle: true,
-        useSafeArea: true,
-        builder: (ctx) => ListView(
-          padding: const EdgeInsets.all(20),
-          children: [
-            const Text('会议摘要 · 轻点填入后保存'),
-            ListTile(
-              title: Text(data['summary']),
-              onTap: () {
-                Navigator.pop(ctx);
-                fill('记录 ${data["summary"]}');
-              },
-            ),
-            for (final t in data['todos'])
-              ListTile(
-                leading: const Icon(Icons.add_task),
-                title: Text(t),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  fill('添加待办 $t');
-                },
-              ),
-          ],
-        ),
-      );
+      setState(() => minutes = data);
+      await review(data);
     } catch (e) {
       failure(e);
     } finally {
       if (mounted) setState(() => busy = false);
     }
+  }
+
+  Future<void> review(Map data) async {
+    await showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (ctx) => ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          const Text('点选摘要或待办，编辑后保存'),
+          ListTile(
+            title: Text(data['summary']),
+            onTap: () {
+              Navigator.pop(ctx);
+              fill(data['summary']);
+            },
+          ),
+          for (final t in data['todos'])
+            ListTile(
+              leading: const Icon(Icons.add_task),
+              title: Text(t),
+              onTap: () {
+                Navigator.pop(ctx);
+                fill(t, 'create_todo');
+              },
+            ),
+        ],
+      ),
+    );
   }
 
   Future<void> toggle(Map e) async {
@@ -391,8 +494,17 @@ class _HomeState extends State<Home> {
     color: Colors.white,
     elevation: 0,
     child: ListTile(
-      title: Text(stamp(f.lastModifiedSync())),
-      subtitle: Text('WAV · ${(f.lengthSync() / 1024).round()} KB'),
+      title: Text(
+        f.uri.pathSegments.last.contains('_')
+            ? f.uri.pathSegments.last.split('_').skip(1).join('_')
+            : '录音 · ${stamp(f.lastModifiedSync())}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      subtitle: TextButton(
+        onPressed: busy || recording ? null : () => organize(f),
+        child: const Text('转成文字'),
+      ),
       leading: IconButton(
         icon: Icon(
           playing == f.path ? Icons.stop_circle : Icons.play_circle,
@@ -428,7 +540,7 @@ class _HomeState extends State<Home> {
           PopupMenuItem(
             value: '整理',
             enabled: !busy && task.isEmpty,
-            child: const Text('本机转写'),
+            child: const Text('转成文字'),
           ),
           const PopupMenuItem(value: '删除', child: Text('删除录音')),
         ],
@@ -462,7 +574,7 @@ class _HomeState extends State<Home> {
           ],
         ),
         actions: [
-          Text(left == null ? '离线模式' : '今日剩余 $left 次'),
+          if (left != null && left! <= 2) Text('今天还能保存 $left 条'),
           const SizedBox(width: 18),
         ],
       ),
@@ -504,15 +616,40 @@ class _HomeState extends State<Home> {
                   style: TextStyle(fontSize: 26, fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: 18),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final e in labels.entries)
+                      ChoiceChip(
+                        showCheckmark: false,
+                        label: Text(e.value),
+                        selected: kind == e.key,
+                        onSelected: busy
+                            ? null
+                            : (_) => setState(() => kind = e.key),
+                      ),
+                  ],
+                ),
+                if (kind == 'create_reminder')
+                  TextButton.icon(
+                    onPressed: chooseTime,
+                    icon: const Icon(Icons.schedule),
+                    label: Text(dueAt == null ? '选择提醒时间' : stamp(dueAt!)),
+                  ),
+                const SizedBox(height: 10),
                 TextField(
                   controller: input,
                   enabled: !busy,
                   minLines: 4,
                   maxLines: 8,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     filled: true,
                     fillColor: Colors.white,
-                    hintText: '写想法，或输入「明天9点提醒我开会」',
+                    hintText: kind == 'note'
+                        ? '写下灵感、会议重点或一段想法…'
+                        : kind == 'create_todo'
+                        ? '接下来要做什么？'
+                        : '想提醒自己做什么？',
                     border: OutlineInputBorder(
                       borderSide: BorderSide.none,
                       borderRadius: BorderRadius.all(Radius.circular(18)),
@@ -529,32 +666,61 @@ class _HomeState extends State<Home> {
                     const Spacer(),
                     FilledButton(
                       onPressed: busy ? null : submit,
-                      child: const Text('执行'),
+                      child: Text(
+                        kind == 'note'
+                            ? '保存笔记'
+                            : kind == 'create_todo'
+                            ? '添加待办'
+                            : '设置提醒',
+                      ),
                     ),
                   ],
                 ),
-                Wrap(
-                  spacing: 8,
+                const SizedBox(height: 12),
+                Row(
                   children: [
-                    for (final s in ['记录', '添加待办', '明天9点提醒我'])
-                      ActionChip(
-                        label: Text(s),
-                        onPressed: () => fill('$s ${input.text}'),
+                    Expanded(
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: orange,
+                          minimumSize: const Size(0, 52),
+                        ),
+                        onPressed: () =>
+                            recording ? setState(() => page = 2) : record(),
+                        icon: const Icon(Icons.mic),
+                        label: Text(recording ? '返回录音' : '开始录音'),
                       ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 52),
+                        ),
+                        onPressed: recording || busy ? null : importAudio,
+                        icon: const Icon(Icons.folder_open),
+                        label: const Text('导入音频'),
+                      ),
+                    ),
                   ],
                 ),
-                const SizedBox(height: 20),
-                FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: orange,
-                    minimumSize: const Size.fromHeight(54),
-                  ),
-                  onPressed: () =>
-                      recording ? setState(() => page = 2) : record(),
-                  icon: const Icon(Icons.mic),
-                  label: Text(recording ? '返回录音' : '离线录音'),
-                ),
                 const SizedBox(height: 22),
+                if (minutes != null)
+                  Row(
+                    children: [
+                      TextButton.icon(
+                        onPressed: busy ? null : () => review(minutes!),
+                        icon: const Icon(Icons.subject),
+                        label: const Text('查看上次摘要与待办'),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        tooltip: '关闭摘要',
+                        onPressed: () => setState(() => minutes = null),
+                        icon: const Icon(Icons.close),
+                      ),
+                    ],
+                  ),
                 Text(status.isEmpty ? '最近记录' : status),
                 ...entries.take(4).map((e) => tile(e)),
               ],
@@ -583,7 +749,11 @@ class _HomeState extends State<Home> {
                 ...rows.map((e) => tile(e)),
               ],
               if (page == 2) ...[
-                const Center(child: Text('本机录音 · 无需网络')),
+                Center(
+                  child: Text(
+                    recording ? (paused ? '已暂停' : '录音中') : '轻点麦克风开始录音',
+                  ),
+                ),
                 const SizedBox(height: 16),
                 Center(
                   child: Text(
@@ -618,7 +788,17 @@ class _HomeState extends State<Home> {
                     child: Text(paused ? '继续录音' : '暂停录音'),
                   ),
                 const SizedBox(height: 22),
-                Text('已保存 · ${clips.length} 段'),
+                Row(
+                  children: [
+                    Text('我的录音 · ${clips.length}'),
+                    const Spacer(),
+                    TextButton.icon(
+                      onPressed: recording || busy ? null : importAudio,
+                      icon: const Icon(Icons.folder_open),
+                      label: const Text('导入音频'),
+                    ),
+                  ],
+                ),
                 ...clips.map((f) => audio(f)),
               ],
             ],

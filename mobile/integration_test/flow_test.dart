@@ -9,8 +9,10 @@ void main() {
     expect(app.host, 'http://127.0.0.1:8766');
     app.main();
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), '添加待办 检查样机');
-    await tester.tap(find.text('执行'));
+    await tester.tap(find.text('待办').first);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '检查样机');
+    await tester.tap(find.text('添加待办'));
     await tester.pumpAndSettle();
     await tester.pump(const Duration(seconds: 2));
     expect(find.text('检查样机'), findsWidgets);
@@ -31,6 +33,6 @@ void main() {
     await tester.tap(find.byTooltip('结束并保存'));
     await tester.pumpAndSettle();
     await tester.pump(const Duration(seconds: 1));
-    expect(find.textContaining('WAV'), findsWidgets);
+    expect(find.text('转成文字'), findsWidgets);
   });
 }
