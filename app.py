@@ -42,7 +42,7 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost
 
 class Command(BaseModel):
     id: UUID
-    text: str = Field(min_length=1, max_length=2000)
+    text: str = Field(min_length=1, max_length=16000)
 
 
 def remaining(db):

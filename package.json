@@ -1,0 +1,19 @@
+{
+  "name": "echo-desk",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "build": "esbuild ui.jsx --bundle --minify --outdir=dist && cp index.html dist/"
+  },
+  "dependencies": {
+    "esbuild": "^0.28.2",
+    "idb": "^8.0.4",
+    "lucide-react": "^1.91.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "prettier": "^3.10.3"
+  }
+}

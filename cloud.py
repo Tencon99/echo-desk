@@ -4,7 +4,8 @@ from urllib.parse import urlsplit
 
 import httpx
 from dotenv import dotenv_values
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 router = APIRouter()
@@ -92,6 +93,13 @@ def poll(task: str):
         raise HTTPException(400, "任务编号无效")
     try:
         data = tingwu(dotenv_values(".env.local", interpolate=False), task=task)
+        if data["TaskStatus"] in ("COMPLETED", "FAILED", "INVALID") and task in pending:
+            try:
+                bucket(dotenv_values(".env.local", interpolate=False)).delete_object(pending[task])
+                pending.pop(task, None)
+            except Exception:
+                import logging
+                logging.warning("临时录音未删除，请检查 OSS 生命周期")
         if data["TaskStatus"] == "COMPLETED":
             return results(data["Result"])
         if data["TaskStatus"] in ("FAILED", "INVALID"):
@@ -101,3 +109,48 @@ def poll(task: str):
         raise
     except Exception:
         raise HTTPException(502, "暂时无法读取听悟结果，请重试查询") from None
+
+
+def bucket(cfg):
+    import oss2
+    auth = oss2.Auth(cfg["ALIBABA_CLOUD_ACCESS_KEY_ID"], cfg["ALIBABA_CLOUD_ACCESS_KEY_SECRET"])
+    return oss2.Bucket(auth, "https://" + cfg["OSS_ENDPOINT"], cfg["OSS_BUCKET"])
+
+
+def upload_audio(content):
+    import subprocess
+    cfg = dotenv_values(".env.local", interpolate=False)
+    if not all(cfg.get(k) for k in ("OSS_BUCKET", "OSS_ENDPOINT", "TINGWU_APP_KEY",
+                                    "ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET")):
+        raise HTTPException(400, "请在 .env.local 填写听悟、阿里云访问密钥和 OSS 配置")
+    key = "echo-desk/" + uuid4().hex + ".mp3"
+    try:
+        audio = subprocess.run(["ffmpeg", "-v", "error", "-protocol_whitelist", "pipe",
+            "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", "-f", "mp3", "pipe:1"],
+            input=content, capture_output=True, check=True, timeout=180).stdout
+        store = bucket(cfg)
+        store.put_object(key, audio, headers={"x-oss-object-acl": "private"})
+        try:
+            task = tingwu(cfg, url=store.sign_url("GET", key, 21600))["TaskId"]
+        except Exception:
+            store.delete_object(key)
+            raise
+        pending[task] = key
+        return {"task": task}
+    except Exception:
+        raise HTTPException(502, "录音提交失败，请检查 ffmpeg、OSS 权限和听悟配置") from None
+
+
+pending = {}
+
+
+@router.post("/api/audio")
+async def audio(request: Request):
+    if request.headers.get("x-echo-upload") != "1":
+        raise HTTPException(403, "请从录音列表提交")
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > 100 * 1024 ** 2:
+            raise HTTPException(413, "仅支持 100 MB 以内的录音")
+        buf.extend(chunk)
+    return await run_in_threadpool(upload_audio, bytes(buf))
