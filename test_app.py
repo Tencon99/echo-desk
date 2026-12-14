@@ -62,3 +62,30 @@ def test_cloud(tmp_path, monkeypatch):
     monkeypatch.setattr(cloud.httpx, "post", lambda *a,**k: Reply())
     assert c.post("/api/organize", json={"text":"https://example.org/a.mp3"}).json()=={"task":"abc"}
     assert c.get("/api/organize/abc").json()==c.post("/api/organize",json={"text":"评审"}).json()=={"summary":"评审","todos":["发方案"]}
+
+
+def test_recording_upload(tmp_path, monkeypatch):
+    import cloud
+    import subprocess
+    import shutil
+    import pytest
+    if not shutil.which("ffmpeg"):
+        pytest.skip("需要 ffmpeg")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path/".env.local").write_text("TINGWU_APP_KEY=a\nALIBABA_CLOUD_ACCESS_KEY_ID=b\nALIBABA_CLOUD_ACCESS_KEY_SECRET=c\nOSS_BUCKET=test\nOSS_ENDPOINT=oss-cn-beijing.aliyuncs.com")
+    objects = {}
+    class Store:
+        def put_object(self,key,data,headers):
+            assert headers["x-oss-object-acl"]=="private"
+            objects[key]=data
+        def sign_url(self,*args): return "https://example.com/test"
+        def delete_object(self,key): del objects[key]
+    monkeypatch.setattr(cloud,"bucket",lambda cfg: Store())
+    monkeypatch.setattr(cloud,"tingwu",lambda *args, **kwargs: {"TaskId":"123","TaskStatus":"FAILED"})
+    audio = subprocess.check_output(["ffmpeg","-v","error","-f","lavfi","-i","sine=duration=1","-f","webm","pipe:1"])
+    c=TestClient(app)
+    assert c.post("/api/audio",content=audio).status_code==403
+    assert c.post("/api/audio",headers={"X-Echo-Upload":"1"},content=audio).json()=={"task":"123"}
+    assert len(next(iter(objects.values())))>1000
+    assert c.get("/api/organize/123").status_code==422
+    assert not objects
