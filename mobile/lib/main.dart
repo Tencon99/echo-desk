@@ -258,7 +258,7 @@ class _HomeState extends State<Home> {
     if (task.isEmpty &&
         !await confirm(
           '整理会议内容',
-          '将${file == null ? "输入内容" : "录音通过私有 OSS"}发送至阿里云，可能产生费用。',
+          file == null ? '将输入内容发送至阿里云，可能产生费用。' : '在 Mac 本机转写并填入速记，原录音保留在手机。',
         )) {
       return;
     }
@@ -271,6 +271,10 @@ class _HomeState extends State<Home> {
               file: file,
             )
           : {'task': task};
+      if (file != null && data['transcript'] != null) {
+        if (mounted) fill(data['transcript']);
+        return;
+      }
       for (int n = 0; data['task'] != null; n++) {
         task = data['task'];
         if (n == 120) {
@@ -424,7 +428,7 @@ class _HomeState extends State<Home> {
           PopupMenuItem(
             value: '整理',
             enabled: !busy && task.isEmpty,
-            child: const Text('整理摘要与待办'),
+            child: const Text('本机转写'),
           ),
           const PopupMenuItem(value: '删除', child: Text('删除录音')),
         ],

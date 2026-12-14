@@ -93,13 +93,6 @@ def poll(task: str):
         raise HTTPException(400, "任务编号无效")
     try:
         data = tingwu(dotenv_values(".env.local", interpolate=False), task=task)
-        if data["TaskStatus"] in ("COMPLETED", "FAILED", "INVALID") and task in pending:
-            try:
-                bucket(dotenv_values(".env.local", interpolate=False)).delete_object(pending[task])
-                pending.pop(task, None)
-            except Exception:
-                import logging
-                logging.warning("临时录音未删除，请检查 OSS 生命周期")
         if data["TaskStatus"] == "COMPLETED":
             return results(data["Result"])
         if data["TaskStatus"] in ("FAILED", "INVALID"):
@@ -111,37 +104,49 @@ def poll(task: str):
         raise HTTPException(502, "暂时无法读取听悟结果，请重试查询") from None
 
 
-def bucket(cfg):
-    import oss2
-    auth = oss2.Auth(cfg["ALIBABA_CLOUD_ACCESS_KEY_ID"], cfg["ALIBABA_CLOUD_ACCESS_KEY_SECRET"])
-    return oss2.Bucket(auth, "https://" + cfg["OSS_ENDPOINT"], cfg["OSS_BUCKET"])
+from threading import Lock
+from functools import lru_cache
+import subprocess
+import numpy as np
+
+transcription_lock = Lock()
 
 
-def upload_audio(content):
-    import subprocess
-    cfg = dotenv_values(".env.local", interpolate=False)
-    if not all(cfg.get(k) for k in ("OSS_BUCKET", "OSS_ENDPOINT", "TINGWU_APP_KEY",
-                                    "ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET")):
-        raise HTTPException(400, "请在 .env.local 填写听悟、阿里云访问密钥和 OSS 配置")
-    key = "echo-desk/" + uuid4().hex + ".mp3"
+@lru_cache(maxsize=1)
+def local_model():
+    from faster_whisper import WhisperModel
+    return WhisperModel("small", device="cpu", compute_type="int8", local_files_only=True)
+
+
+def decode(content):
+    pcm = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
+         "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
+        input=content, capture_output=True, timeout=180, check=True,
+    )
+    return np.frombuffer(pcm.stdout, dtype="<f4")
+
+
+def transcribe(content):
+    if not transcription_lock.acquire(blocking=False):
+        raise HTTPException(409, "本机正在转写另一段录音，请稍后再试")
     try:
-        audio = subprocess.run(["ffmpeg", "-v", "error", "-protocol_whitelist", "pipe",
-            "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", "-f", "mp3", "pipe:1"],
-            input=content, capture_output=True, check=True, timeout=180).stdout
-        store = bucket(cfg)
-        store.put_object(key, audio, headers={"x-oss-object-acl": "private"})
         try:
-            task = tingwu(cfg, url=store.sign_url("GET", key, 21600))["TaskId"]
+            model = local_model()
         except Exception:
-            store.delete_object(key)
-            raise
-        pending[task] = key
-        return {"task": task}
+            raise HTTPException(503, "请先在 Mac 安装离线转写模型，录音仍保留在本机") from None
+        segments, _ = model.transcribe(decode(content), language="zh", beam_size=2,
+                                       initial_prompt="请使用简体中文，以下是会议记录。")
+        text = "".join(segment.text for segment in segments).strip()
+        if not text:
+            raise HTTPException(422, "未识别到语音")
+        return {"transcript": text}
+    except HTTPException:
+        raise
     except Exception:
-        raise HTTPException(502, "录音提交失败，请检查 ffmpeg、OSS 权限和听悟配置") from None
-
-
-pending = {}
+        raise HTTPException(422, "无法读取录音，请先确认能正常回放") from None
+    finally:
+        transcription_lock.release()
 
 
 @router.post("/api/audio")
@@ -153,4 +158,4 @@ async def audio(request: Request):
         if len(buf) + len(chunk) > 100 * 1024 ** 2:
             raise HTTPException(413, "仅支持 100 MB 以内的录音")
         buf.extend(chunk)
-    return await run_in_threadpool(upload_audio, bytes(buf))
+    return await run_in_threadpool(transcribe, bytes(buf))

@@ -56,7 +56,7 @@ function Clip({ clip, reload, organize, loading }) {
         </button>
       )}
       <button disabled={loading} onClick={() => organize(clip)}>
-        整理录音
+        本机转写
       </button>
       <button onClick={remove}>删除</button>
     </div>
@@ -126,7 +126,7 @@ export default function Meeting({ text, api, warn, edit, field }) {
       !resume &&
       !confirm(
         clip
-          ? "将录音上传到私有 OSS 并提交听悟，可能产生费用。若中断，临时文件需通过桶生命周期清理。继续？"
+          ? "由本机转写录音，结果会填入编辑框，原录音仍保留在浏览器。继续？"
           : "将输入内容提交给阿里云整理，可能产生费用。继续？",
       )
     )
@@ -145,6 +145,8 @@ export default function Meeting({ text, api, warn, edit, field }) {
         });
         out = await resp.json();
         if (!resp.ok) throw Error(out.detail);
+        fill(out.transcript);
+        return;
       } else out = await api("organize", "POST", { text: text.trim() });
       for (let n = 0; out.task; n++) {
         track(out.task);

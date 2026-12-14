@@ -3,7 +3,6 @@ import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
   AudioLines,
-  Mic,
   ArrowUpRight,
   Search,
   Check,
@@ -63,9 +62,9 @@ function App() {
     [trace, show] = useState(null),
     [error, warn] = useState(""),
     [busy, lock] = useState(false),
-    [now, tick] = useState(Date.now()),
-    [mic, listen] = useState(null);
-  const field = useRef(),
+    [now, tick] = useState(Date.now());
+  const lookup = useRef(),
+    field = useRef(),
     retry = useRef();
   async function refresh() {
     set(await api("state"));
@@ -73,7 +72,25 @@ function App() {
   useEffect(() => {
     refresh().catch(() => warn("无法连接本地服务，请刷新重试"));
     const id = setInterval(() => tick(Date.now()), 5000);
-    return () => clearInterval(id);
+    const update = () => {
+      if (!document.hidden) refresh().catch(() => {});
+    };
+    const sync = setInterval(update, 15000);
+    const shortcuts = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        lookup.current.focus();
+        lookup.current.select();
+      }
+    };
+    window.addEventListener("focus", update);
+    window.addEventListener("keydown", shortcuts);
+    return () => {
+      clearInterval(id);
+      clearInterval(sync);
+      window.removeEventListener("focus", update);
+      window.removeEventListener("keydown", shortcuts);
+    };
   }, []);
   const due = data.entries.filter(
     (i) => !i.done && i.due && Date.parse(i.due) <= now,
@@ -109,24 +126,6 @@ function App() {
     } finally {
       lock(false);
     }
-  }
-  function voice() {
-    if (mic) {
-      mic.stop();
-      return;
-    }
-    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!Speech) return warn("浏览器不支持语音输入，请用 Chrome 或键盘输入");
-    if (!confirm("浏览器可能将语音发送到其识别服务。是否启用语音输入？"))
-      return;
-    const r = new Speech();
-    r.lang = "zh-CN";
-    r.onresult = (e) => edit((s) => s + e.results[0][0].transcript);
-    r.onerror = () => warn("语音识别失败，请检查麦克风权限和网络");
-    r.onend = () => listen(null);
-    warn("");
-    r.start();
-    listen(r);
   }
   async function toggle(i) {
     try {
@@ -189,15 +188,12 @@ function App() {
             placeholder="输入想法、会议原文，或粘贴 HTTPS 音频链接…"
           />
           <footer>
-            <button onClick={voice} disabled={busy}>
-              <Mic size={17} />
-              {mic ? "停止录音" : "语音输入"}
-            </button>
+            <small>⌘ + Enter 执行</small>
             <span />
             今日还可写入 {data.left} 次
             <button
               className="send"
-              disabled={!!mic || busy || !text.trim()}
+              disabled={busy || !text.trim()}
               onClick={submit}
             >
               {busy ? "处理中" : "执行"}
@@ -248,12 +244,13 @@ function App() {
           <Search size={17} />
           <input
             type="search"
+            ref={lookup}
             value={q}
             onChange={(e) => {
               search(e.target.value);
               show(null);
             }}
-            placeholder="搜索记录"
+            placeholder="搜索记录　⌘ K"
           />
         </label>
       </nav>
