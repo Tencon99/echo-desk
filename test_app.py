@@ -94,3 +94,18 @@ def test_decode_audio():
         sound = subprocess.check_output(["ffmpeg", "-v", "error", "-f", "lavfi",
                                          "-i", "sine=duration=1", "-f", fmt, "pipe:1"])
         assert abs(len(decode(sound)) - 16000) < 1000
+
+
+def test_explicit_capture(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    monkeypatch.setenv("ECHO_DATA", str(tmp_path))
+    with TestClient(app) as c:
+        draft = {"id":str(uuid4()), "kind":"note", "text":"搜索 评审进展"}
+        assert c.post("/api/run", json=draft).json()["tool"] == "note"
+        assert c.post("/api/run", json={**draft,"kind":"create_todo"}).status_code == 409
+        reminder = {**draft, "id":str(uuid4()), "kind":"create_reminder"}
+        assert c.post("/api/run",json=reminder).status_code == 422
+        reminder["when"]=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat()
+        for _ in range(2):
+            assert c.post("/api/run",json=reminder).is_success
+        assert c.get("/api/state").json()["left"] == 8

@@ -268,3 +268,89 @@ audio {
     gap: 8px;
   }
 }
+.modes,
+.saved {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.modes {
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #eeeae0;
+}
+.modes button[aria-pressed="true"] {
+  background: #e3eee5;
+  color: #214b3b;
+  font-weight: 650;
+}
+.actions .record,
+.actions .record:hover {
+  background: #bd4c24;
+  color: white;
+}
+.actions button {
+  min-height: 44px;
+  padding: 9px 18px;
+}
+.actions .alert {
+  margin: 0;
+}
+.count {
+  font-variant-numeric: tabular-nums;
+}
+.cliptitle {
+  flex: 1 1 175px;
+  min-width: 0;
+}
+.cliptitle small {
+  display: block;
+  margin-top: 3px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.clip {
+  border-top: 1px solid #d7dbd1;
+  padding-top: 12px;
+}
+.saved {
+  color: #24563c;
+  font-size: 14px;
+}
+.time {
+  margin-bottom: 12px;
+  width: fit-content;
+  max-width: 100%;
+  flex-wrap: wrap;
+  border-radius: 10px;
+}
+.time input {
+  width: auto;
+  min-width: 0;
+}
+@media (max-width: 620px) {
+  .modes button {
+    flex: 1;
+    padding: 9px 2px;
+    gap: 4px;
+  }
+  .actions {
+    gap: 7px;
+  }
+  .actions button {
+    flex: 1 1 auto;
+    padding: 9px 10px;
+  }
+  footer small {
+    display: none;
+  }
+  header button {
+    padding: 6px;
+  }
+  textarea {
+    font-size: 16px;
+  }
+  .clip button {
+    padding: 9px 5px;
+  }
+}

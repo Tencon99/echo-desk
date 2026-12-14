@@ -12,6 +12,7 @@ router = APIRouter()
 
 
 class Input(BaseModel):
+    text_only: bool = False
     text: str = Field(min_length=1, max_length=16000)
 
 
@@ -68,11 +69,11 @@ def results(links):
 def organize(data: Input):
     cfg = dotenv_values(".env.local", interpolate=False)
     try:
-        if data.text.startswith("https://"):
+        if not data.text_only and data.text.startswith("https://"):
             return {"task": tingwu(cfg, url=data.text)["TaskId"]}
         key = cfg.get("DASHSCOPE_API_KEY")
         if not key:
-            raise HTTPException(400, "请在 .env.local 填写 DASHSCOPE_API_KEY")
+            raise HTTPException(400, "暂时无法整理，可以先保存笔记")
         response = httpx.post("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
             headers={"Authorization": "Bearer " + key}, timeout=80,
             json={"model": cfg.get("DASHSCOPE_MODEL") or "qwen-plus",
@@ -84,7 +85,7 @@ def organize(data: Input):
     except HTTPException:
         raise
     except Exception:
-        raise HTTPException(502, "提交失败，请检查密钥、模型权限和输入内容") from None
+        raise HTTPException(502, "暂时无法整理，请稍后再试") from None
 
 
 @router.get("/api/organize/{task}")
@@ -129,12 +130,12 @@ def decode(content):
 
 def transcribe(content):
     if not transcription_lock.acquire(blocking=False):
-        raise HTTPException(409, "本机正在转写另一段录音，请稍后再试")
+        raise HTTPException(409, "正在处理另一段录音，请稍后再试")
     try:
         try:
             model = local_model()
         except Exception:
-            raise HTTPException(503, "请先在 Mac 安装离线转写模型，录音仍保留在本机") from None
+            raise HTTPException(503, "暂时无法转成文字，录音已保留") from None
         segments, _ = model.transcribe(decode(content), language="zh", beam_size=2,
                                        initial_prompt="请使用简体中文，以下是会议记录。")
         text = "".join(segment.text for segment in segments).strip()

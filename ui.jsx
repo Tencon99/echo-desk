@@ -10,7 +10,6 @@ import {
   NotebookPen,
   CircleCheck,
   Square,
-  HardDrive,
 } from "lucide-react";
 import "./ui.css";
 
@@ -27,12 +26,6 @@ const icons = {
   create_todo: CircleCheck,
   create_reminder: Bell,
 };
-const examples = [
-  "记录 今天的讨论重点是",
-  "添加待办 确认会议时间",
-  "明天上午9点提醒我发方案",
-  "查看待办",
-];
 const date = (t) =>
   new Date(t).toLocaleString("zh-CN", {
     month: "numeric",
@@ -55,6 +48,8 @@ async function api(url, method, body) {
   return data;
 }
 function App() {
+  const [kind, choose] = useState("note"),
+    [when, schedule] = useState("");
   const [data, set] = useState({ entries: [], left: "—" }),
     [tab, select] = useState("all"),
     [q, search] = useState(""),
@@ -70,7 +65,7 @@ function App() {
     set(await api("state"));
   }
   useEffect(() => {
-    refresh().catch(() => warn("无法连接本地服务，请刷新重试"));
+    refresh().catch(() => warn("暂时无法加载笔记，请刷新重试"));
     const id = setInterval(() => tick(Date.now()), 5000);
     const update = () => {
       if (!document.hidden) refresh().catch(() => {});
@@ -112,12 +107,31 @@ function App() {
     lock(true);
     warn("");
     try {
-      if (retry.current?.text !== text)
-        retry.current = { text, id: crypto.randomUUID() };
+      if (
+        kind === "create_reminder" &&
+        (!when || Date.parse(when) <= Date.now())
+      )
+        throw Error("请选择未来的提醒时间");
+      const draft = {
+        kind,
+        text,
+        ...(kind === "create_reminder"
+          ? { when: new Date(when).toISOString() }
+          : {}),
+      };
+      if (
+        !retry.current ||
+        retry.current.text !== text ||
+        retry.current.kind !== kind ||
+        retry.current.when !== draft.when
+      )
+        retry.current = { ...draft, id: crypto.randomUUID() };
       const result = await api("run", "POST", retry.current);
       await refresh();
       retry.current = null;
       edit("");
+      choose("note");
+      schedule("");
       filter(result.tool === "get_todos" ? "get_todos" : "all");
       if (result.tool === "search_notes") search(result.body);
       show(result);
@@ -143,8 +157,21 @@ function App() {
         <strong>回响笔记</strong>
         <small>ECHO DESK</small>
         <span />
-        <HardDrive size={16} />
-        本机存储
+        <button
+          onClick={() => {
+            filter("get_todos");
+            document
+              .querySelector("nav")
+              .scrollIntoView({ behavior: "smooth" });
+          }}
+        >
+          <CircleCheck size={17} />
+          待完成{" "}
+          {
+            data.entries.filter((i) => i.tool === "create_todo" && !i.done)
+              .length
+          }
+        </button>
       </header>
       {due.length > 0 && (
         <button className="alert" onClick={() => filter("create_reminder")}>
@@ -176,6 +203,34 @@ function App() {
         </small>
         <h1>此刻，想记点什么？</h1>
         <article>
+          <div className="modes">
+            {Object.entries(icons).map(([key, Icon]) => (
+              <button
+                key={key}
+                aria-pressed={kind === key}
+                disabled={busy}
+                onClick={() => {
+                  choose(key);
+                  warn("");
+                  show(null);
+                  field.current.focus();
+                }}
+              >
+                <Icon size={16} />
+                {names[key]}
+              </button>
+            ))}
+          </div>
+          {kind === "create_reminder" && (
+            <label className="time">
+              提醒时间
+              <input
+                type="datetime-local"
+                value={when}
+                onChange={(e) => schedule(e.target.value)}
+              />
+            </label>
+          )}
           <textarea
             ref={field}
             maxLength={16000}
@@ -185,48 +240,41 @@ function App() {
             onKeyDown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") submit();
             }}
-            placeholder="输入想法、会议原文，或粘贴 HTTPS 音频链接…"
+            placeholder={
+              kind === "note"
+                ? "写下灵感、会议重点或一段想法…"
+                : kind === "create_todo"
+                  ? "接下来要做什么？"
+                  : "想提醒自己做什么？"
+            }
           />
           <footer>
-            <small>⌘ + Enter 执行</small>
+            <small>⌘ + Enter 保存</small>
             <span />
-            今日还可写入 {data.left} 次
+            {data.left <= 2 && "今天还能保存 " + data.left + " 条"}
             <button
               className="send"
               disabled={busy || !text.trim()}
               onClick={submit}
             >
-              {busy ? "处理中" : "执行"}
+              {busy
+                ? "保存中…"
+                : kind === "note"
+                  ? "保存笔记"
+                  : kind === "create_todo"
+                    ? "添加待办"
+                    : "设置提醒"}
               <ArrowUpRight size={18} />
             </button>
           </footer>
         </article>
-        <div className="examples">
-          试一试
-          {examples.map((v, i) => (
-            <button
-              key={v}
-              onClick={() => {
-                edit(v);
-                field.current.focus();
-              }}
-            >
-              {["记笔记", "加待办", "设提醒", "查待办"][i]}
-            </button>
-          ))}
-        </div>
-        <Meeting {...{ text, api, warn, edit, field }} />
+        <Meeting {...{ text, api, warn, edit, field, choose, show, busy }} />
         {error && <p role="alert">{error}</p>}
         {trace && (
-          <details open>
-            <summary>
-              已执行 · {names[trace.tool]}　{trace.ids.length} 条
-            </summary>
-            <code>{trace.tool}</code>　{trace.body} →{" "}
-            {["get_todos", "search_notes"].includes(trace.tool)
-              ? "查询完成"
-              : "已保存"}
-          </details>
+          <p role="status" className="saved">
+            <Check size={16} />
+            {names[trace.tool]}已保存
+          </p>
         )}
       </section>
       <nav>
@@ -286,10 +334,10 @@ function App() {
             {q
               ? "没有找到匹配的记录"
               : tab === "all"
-                ? "从第一条手记开始"
+                ? "还没有记录"
                 : "暂无" + names[tab]}
           </h3>
-          {q ? "换个关键词试试" : "在上方输入内容，按 ⌘ + Enter 执行"}
+          {q ? "换个关键词试试" : "写点想法，或录下这次讨论"}
         </aside>
       )}
     </main>

@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+from typing import Literal
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import UUID
@@ -42,6 +44,8 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost
 
 class Command(BaseModel):
     id: UUID
+    kind: Literal["note", "create_todo", "create_reminder"] | None = None
+    when: datetime | None = None
     text: str = Field(min_length=1, max_length=16000)
 
 
@@ -62,10 +66,20 @@ def run(cmd: Command):
         db.execute("SELECT pg_advisory_xact_lock(43170)")
         old = db.execute("SELECT * FROM entries WHERE id=%s", (cmd.id,)).fetchone()
         if old:
-            if old["original"] != cmd.text:
+            if old["original"] != cmd.text or (cmd.kind and (cmd.kind != old["tool"] or cmd.when != old["due"])):
                 raise HTTPException(409, "请求编号已使用")
             return dict(tool=old["tool"], body=old["body"], ids=[cmd.id])
-        tool, body, due = plan(cmd.text)
+        if cmd.kind:
+            tool, body, due = cmd.kind, cmd.text.strip(), cmd.when
+            if not body:
+                raise HTTPException(422, "先写点内容吧")
+            if tool == "create_reminder":
+                if not due or not due.tzinfo or due <= datetime.now(timezone.utc):
+                    raise HTTPException(422, "请选择未来的提醒时间")
+            elif due:
+                raise HTTPException(422, "只有提醒需要设置时间")
+        else:
+            tool, body, due = plan(cmd.text)
         if tool == "search_notes":
             rows = db.execute("SELECT id FROM entries WHERE strpos(lower(original),lower(%s))>0", (body,))
         elif tool == "get_todos":
