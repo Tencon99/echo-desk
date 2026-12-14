@@ -1,0 +1,8 @@
+{"version":1,"author":"Echo Desk","editor":"wokwi","parts":[
+{"type":"wokwi-esp32-devkit-v1","id":"esp","top":0,"left":0,"attrs":{}},
+{"type":"wokwi-pushbutton","id":"rec","top":35,"left":175,"attrs":{"color":"blue","label":"REC / STOP","key":"R"}},
+{"type":"wokwi-led","id":"led","top":-32,"left":170,"attrs":{"color":"red","label":"Recording"}},
+{"type":"wokwi-resistor","id":"r1","top":-48,"left":106,"attrs":{"value":"220"}}],
+"connections":[["esp:TX0","$serialMonitor:RX","",[]],["esp:RX0","$serialMonitor:TX","",[]],
+["rec:1.l","esp:D27","blue",[]],["rec:2.l","esp:GND.1","black",[]],
+["esp:D26","r1:1","red",[]],["r1:2","led:A","red",[]],["led:C","esp:GND.2","black",[]]]}

@@ -1,0 +1,6 @@
+.pio/
+.generated/
+node_modules/
+
+micropython/micropython.bin
+micropython/*.part

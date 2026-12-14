@@ -1,0 +1,1 @@
+{"name":"echo-desk-simulator","version":"0.1.0","private":true,"engines":{"node":">=20"},"scripts":{"test":"node run.mjs --demo"},"dependencies":{"playwright-core":"1.66.0"}}
