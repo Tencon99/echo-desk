@@ -34,3 +34,31 @@ def test_planner():
     assert plan("我还有什么没做")[0] == "get_todos"
     assert plan("记录 明天提醒我")[0] == "note"
     assert plan("明天下午3点半提醒我开会")[2].hour == 15
+
+
+def test_cloud(tmp_path, monkeypatch):
+    import cloud
+    from aliyunsdkcore.client import AcsClient
+    import json
+    monkeypatch.chdir(tmp_path)
+    c = TestClient(app)
+    assert c.post("/api/organize", json={"text":"会议"}).status_code == 400
+    (tmp_path/".env.local").write_text("TINGWU_APP_KEY=a\nALIBABA_CLOUD_ACCESS_KEY_ID=b\nALIBABA_CLOUD_ACCESS_KEY_SECRET=c\nDASHSCOPE_API_KEY=test")
+    def submit(self, req):
+        if req.get_method() == "PUT":
+            params = json.loads(req.get_content())["Parameters"]
+            assert params["MeetingAssistance"]["Types"] == ["Actions"]
+            return b'{"Data":{"TaskId":"abc"}}'
+        links = {k:"https://oss.aliyuncs.com/"+k for k in ["Summarization","MeetingAssistance"]}
+        return json.dumps({"Data":{"TaskStatus":"COMPLETED","Result":links}})
+    monkeypatch.setattr(AcsClient, "do_action_with_exception", submit)
+    class Reply:
+        def raise_for_status(self): pass
+        def json(self):
+            return {"MeetingAssistance":{"Actions":[{"Text":"发方案"}]},
+                    "Summarization":{"ParagraphSummary":"评审"},
+                    "choices":[{"message":{"content":'{"summary":"评审","todos":["发方案"]}'}}]}
+    monkeypatch.setattr(cloud.httpx, "get", lambda *a,**k: Reply())
+    monkeypatch.setattr(cloud.httpx, "post", lambda *a,**k: Reply())
+    assert c.post("/api/organize", json={"text":"https://example.org/a.mp3"}).json()=={"task":"abc"}
+    assert c.get("/api/organize/abc").json()==c.post("/api/organize",json={"text":"评审"}).json()=={"summary":"评审","todos":["发方案"]}
