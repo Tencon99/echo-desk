@@ -11,7 +11,7 @@ __pycache__/
 
 # Local-only review, credentials, and debug recordings
 /private/
-/docs/PART_B_HANDOFF.md
+/docs/*_HANDOFF.md
 /docs/PILOT_6W.md
 /docs/private/
 /.generated/

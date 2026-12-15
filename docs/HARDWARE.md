@@ -2,6 +2,29 @@
 
 先选模式：当前设备 Demo 是**长按录音、松手上传**。用固定输入验证请看「板端模拟音频」；用 Mac 麦克风请看「Mac 原生录音」。下面标记为旧版的双击流程不是当前设备 Demo。
 
+## 设备、App 与网页如何协作
+
+```mermaid
+sequenceDiagram
+    participant Board as Wokwi ESP32
+    participant Bridge as 本机桥
+    participant API as FastAPI
+    participant Worker as 独立 Worker
+    participant Web as 网页
+    participant App as Flutter App
+    Board->>Bridge: 松手后经 RFC2217 同步板载 WAV 和录音编号
+    Bridge->>API: 上传原音并登记设备状态
+    Note over Bridge,App: 本地联调也可由 App 从桥拉取，缓存后上传同一编号
+    API-->>Web: 推送可回放与处理状态
+    API-->>App: 返回同一账号的录音与状态
+    API->>Worker: 邀请试点从 PostgreSQL 领取任务
+    Worker->>API: 写入转写、摘要和待办
+    API-->>Web: 推送任务完成
+    API-->>App: 返回最新便签及处理结果
+```
+
+本机桥负责模拟蓝牙传输流程。仿真板与桥实际通过 RFC2217 串口通信，不会建立真实 BLE 连接；桥上传和 App 缓存上传是两种入口。当前仓库不包含实体硬件验收。
+
 ## 旧版：通过浏览器模拟录音
 
 ```
@@ -118,10 +141,10 @@ ECHO_VERIFY=1 ECHO_SUMMARY=1 ECHO_HOLD=1 ECHO_SIM_PORT=18774 ECHO_ADMIN_TOKEN="$
 1. 在仓库根目录运行 `./simulator/native-mac/build.command` 构建并签名原生助手。用 `./simulator/native-mac/prepare-wokwi.command` 在固定工程 `simulator/native-mac/wokwi/` 构建镜像；若缺官方 ESP32_GENERIC 固件，可把本地官方固件绝对路径作为唯一参数。镜像只用于长按／松手事件，不包含板载音频。
 2. VS Code 始终打开 `simulator/native-mac/wokwi/`，运行 **Wokwi: Start Simulator**。固件改动后在同一路径重建，停掉该仿真标签并从同一项目重开，使 VS Code 重新读取镜像；不要同时启动两个占用 4403 的仿真项目。从仓库根目录运行 `./simulator/native-mac/start.command`。只占本机 4403（Wokwi）及 18783（查看页），不替换板载 4404 / 18785 或其他服务，不复用其数据库。
 3. 打开 **Echo Desk · Mac 录音助手**，本人点击「启用麦克风」并允许系统请求。程序启动或连接设备都不会收音；保持助手和 Wokwi 页面开启，在蓝键长按期间说话，松手即停止。http://127.0.0.1:18783 是本机接收上传和供用户查看的同一个服务。浏览器不用打开也能录音、上传与处理；打开后可查看连接状态和同一张语音便签、回放原音，查看转写与整理结果。
-4. 默认只在 Mac 保存并转写，不发送文字给模型。明确要自动整理时，在第 2 步改用 `ECHO_MIC_AUTO=1 ./simulator/native-mac/start.command`；只有转写文字会发给千问，原音不出 Mac。单段最多约 26 秒；失联放弃未完成的采集，退出桥接关闭收音。
+4. 默认只在 Mac 保存并转写，不发送文字给模型。明确要自动整理时，在第 2 步改用 `ECHO_MIC_AUTO=1 ./simulator/native-mac/start.command`；只有转写文字会发给千问，原音不出 Mac。单段最多 2 分钟，到上限后自动结束并保存；退出桥接关闭收音。
 5. `ECHO_NATIVE_MAC=1 ECHO_SUMMARY=1 ECHO_SIM_PORT=18784 ./simulator/run.command --demo` 的合成样本回归覆盖原音回读、本机转写、千问整理和单次配额，不申请麦克风，不代表真人语音验收。
 
-本轮启动已确认用户本人启用了 Mac 麦克风，独立 Wokwi 尚未在线；未采集真人语音。板端合成样本和原有监听入口均未改动。
+Mac 真麦克风需本人明确授权；板载合成音源模式不使用麦克风。
 
 ### 板端模拟音频（不调用 Mac 或浏览器的麦克风）
 这个模式把合成 WAV 放入 Wokwi 的 ESP32 LittleFS，作为板端虚拟麦克风的固定输入。蓝键 START/STOP 触发状态，固件只采集开始到结束时间窗内的 8 kHz PCM，STOP 后由板端固件封装 WAV、经 RFC2217 分片上传。Mac 仅负责转发，后端保存、自动转写和整理，网页跟踪状态、展示文字和回放。这不是物理 I²S、不是实时环境收音，也不测麦克风音质。

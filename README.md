@@ -2,7 +2,9 @@
 
 回响是一个语音便签 Demo：按住仿真设备说话，松手后上传，网页和手机可以查看同一条便签、回放原音，并看到转写、摘要和待办。没有实物时可用板载合成音源；真实硬件、蓝牙配对和生产部署不在这次验收范围内。
 
-[早期单人模式视频](docs/demo.mp4) · [需求与验收](docs/PRD.md) · [开发记录和回滚](docs/工程记录.md)
+[如何运行](#如何运行单用户) · [架构与关键取舍](#架构与关键取舍) · [功能验证](#功能验证)
+
+[需求与验收](docs/PRD.md) · [开发记录和回滚](docs/工程记录.md)
 
 [手机端运行与验证](mobile/README.md) · [试用验收清单](docs/PILOT_ACCEPTANCE.md) · [录音保存说明](docs/本机录音.md) · [试点录音队列与恢复](docs/PILOT_PROCESSING.md)
 
@@ -16,15 +18,17 @@
 
 从[硬件说明的板载音源章节](docs/HARDWARE.md#板端模拟音频不调用-mac-或浏览器的麦克风)开始。无 Wokwi 授权时先运行自动回归；脚本回放不能代替实际点击仿真板。App 两种模式的入口见[移动端说明](mobile/README.md)。
 
-## 本地启动（单用户）
+## 如何运行（单用户）
 
-准备 uv、Node.js 24、npm 和 ffmpeg。本机转写需预先缓存 faster-whisper small 模型。首次运行会联网安装依赖和构建网页。
+准备 macOS、zsh、uv、Node.js 24（含 npm）及 ffmpeg。无需 API 密钥即可启动网页及运行确定性验收；首次启动会准备 Python 3.12、安装锁定的 npm 依赖并构建网页。需要本机转写时另行缓存 faster-whisper small 模型。
 
 ```sh
+git clone https://github.com/Tencon99/echo-desk.git
+cd echo-desk
 ./start.command
 ```
 
-打开 http://127.0.0.1:8765 ，建议使用 Chrome 普通窗口。终端前台运行时按 Ctrl+C 停止。修改依赖后执行 `uv pip install -r requirements.txt`，修改网页后执行 `npm ci && npm run build`，再重启。
+打开 http://127.0.0.1:8765 ，建议使用 Chrome 普通窗口。终端前台运行时按 Ctrl+C 停止。端口冲突可用 ECHO_PORT=18765 ./start.command，服务仍仅监听本机。修改依赖后执行 `uv pip install -r requirements.txt`，修改网页后执行 `npm ci && npm run build`，再重启。
 
 ## 试用
 
@@ -33,24 +37,11 @@
 - 点击「整理摘要与待办」前先填写本机 .env.local，保存即生效。文字使用百炼 DASHSCOPE_API_KEY。点击「导入音频」选择文件，或从「我的录音」点击「转成文字」，Mac 会在内存中处理并填回文字。新录音单条最多 2 分钟，到时自动结束并保存。文字整理需再次确认。云端单独计费。确认后由千问 Agent 自行调用白名单工具，产品界面回显摘要与已保存的待办；每天最多 10 次智能整理。
 - 新机器首次缓存模型可执行 `.venv/bin/python -c "from faster_whisper import WhisperModel; WhisperModel('small',device='cpu',compute_type='int8')"`。勿将应用暴露到公网，本地单用户模式无登录和磁盘加密。
 
-## 单人模式架构
+## 架构与关键取舍
 
-邀请试点的异步处理链路见[录音队列与恢复](docs/PILOT_PROCESSING.md)。
+React 网页和 Flutter App 共用 FastAPI。Wokwi 模拟按键和板载录音，本机桥负责模拟蓝牙传输，联调实际走 RFC2217 串口；网页和 App 查看同一条便签。邀请试点先保存原音，再由独立 Worker 转写；Agent 自选工具，后端校验权限和参数后执行。PostgreSQL 保存原音、任务和结果，网页用 SSE 接收进度。原音与整理分开，失败仍可回放。结果与额度同事务落库，以录音编号防重复扣次；Free 按账号、北京时间每天限 10 次。试点复用 PostgreSQL 队列，暂不引入 Redis 或对象存储，减少部署依赖。
 
-```mermaid
-flowchart LR
-  A[React] --> B[IndexedDB 录音分片]
-  A --> C[FastAPI]
-  C --> D[手动笔记与 Agent 工具]
-  D --> E[PostgreSQL 本地目录 .data]
-  C -->|确认提交文字| F[千问]
-  C -->|本机内存转写| G[Whisper small]
-  I[Flutter 录音与离线队列] --> C
-  H[Wokwi 设备按键] -->|本机串口桥| A
-  D -->|使用 UUID 幂等写入| E
-```
-
-界面按所选类型保存，不改写原文。旧版指令接口仍支持字符 TF-IDF 最近邻分类。Agent 可保存便签、搜索历史、创建和查看待办、完成明确指定的待办、设置提醒。产品页只显示状态和结果；开发侧执行记录仅在鉴权后的本机后台查看，不记录模型隐藏推理。数据库以请求 UUID 去重，事务锁限制北京时间每日 10 次 AI 处理。测试使用隔离库。运行 `.venv/bin/pytest -q` 验证独立测试库、并发、模拟云端与本机转写边界。
+设备、App、网页的完整交互见[硬件接入图与时序](docs/HARDWARE.md)和[录音队列与恢复](docs/PILOT_PROCESSING.md)。
 
 模型调用参考[阿里云百炼 Function Calling](https://help.aliyun.com/zh/model-studio/qwen-function-calling)。MIT 许可。
 
@@ -58,7 +49,7 @@ flowchart LR
 
 没有实物时可先运行 `./simulator/run.command --demo`。Wokwi 电路、串口桥、真机接口边界见[硬件接入说明](docs/HARDWARE.md)。
 
-## Part B 验收
+## 功能验证
 
 - **Agent 实测**：网页先手动保存「青柠样机周五下午评审」，再输入「查找青柠样机的评审时间，并创建待办：会前确认投影」，点击「整理摘要与待办」。查看摘要与已保存的待办。工具调用只在开发后台查看。真实调用需要有效的千问密钥。
 - **额度、重试和权限**：执行 `.venv/bin/pytest -q`。测试使用隔离数据库，不用真实账号和笔记。Free 每天 10 次以北京时间计；同 UUID 重试不重复写入，普通手动保存不消耗 AI 次数。

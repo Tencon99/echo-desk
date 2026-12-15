@@ -22,7 +22,7 @@
 
 ## 验收入口
 
-- 后端用隔离目录运行 `ECHO_PILOT=1 .venv/bin/python -m pytest -q test_pilot_entitlements.py test_pilot_relay.py test_pilot_devices.py test_pilot_backup.py`。
+- 后端用隔离目录运行 `ECHO_PILOT=1 .venv/bin/python -m pytest -q test_pilot_entitlements.py test_pilot_relay.py test_pilot_devices.py test_pilot_backup.py test_audio_jobs.py test_audio_duration.py`。
 - 本机先构建 Web，`node simulator/test-pilot-browser.mjs` 复验双账号隔离、额度及 Web 路径。
 - 设备侧：见 [App 中继](../simulator/APP_RELAY.md)。固件与 Node 回归不等同于实际操作 Wokwi。
 - 云服务（会消耗少量额度，音频由脚本临时合成）：`ECHO_TEST_CLOUD=1 node simulator/test-cloud-relay-e2e.mjs`。脚本覆盖协议到云处理的联通，但不代替 Flutter 界面点击或真机。

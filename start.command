@@ -9,4 +9,4 @@ if [[ ! -x .venv/bin/uvicorn || ! -f dist/index.html || ! -f admin-dist/index.ht
   npm run build
 fi
 [[ -f .env.local ]] || (umask 077; cp .env.example .env.local)
-exec .venv/bin/uvicorn app:app --host 127.0.0.1 --port 8765
+exec .venv/bin/uvicorn app:app --host 127.0.0.1 --port "${ECHO_PORT:-8765}"
