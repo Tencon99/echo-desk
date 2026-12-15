@@ -7,6 +7,7 @@ from uuid import uuid4
 from urllib.parse import urlsplit
 
 import httpx
+import audio_duration
 from dotenv import dotenv_values
 from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
@@ -91,7 +92,7 @@ def local_model():
 def decode(content):
     pcm = subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
-         "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
+         "-i", "pipe:0", "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
         input=content, capture_output=True, timeout=180, check=True,
     )
     return np.frombuffer(pcm.stdout, dtype="<f4")
@@ -122,7 +123,7 @@ def transcribe(content):
 # 云转写需部署者显式启用；不在本机模式或失败时悄悄上传录音。
 CLOUD_ASR_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
 CLOUD_ASR_MODEL = "qwen3-asr-flash"
-CLOUD_ASR_SECONDS = 180
+CLOUD_ASR_SECONDS = 121
 cloud_asr_log = logging.getLogger("uvicorn.error.echo.asr")
 cloud_asr_slots = BoundedSemaphore(2)
 cloud_asr_window_lock = Lock()
@@ -156,14 +157,14 @@ def cloud_asr_wav(content):
     """统一处理手机、浏览器和设备格式；超出上限报错，不静默截断。"""
     wav = subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
-         "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
+         "-i", "pipe:0", "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
          "-t", str(CLOUD_ASR_SECONDS + 1), "-f", "wav", "pipe:1"],
         input=content, capture_output=True, timeout=35, check=True,
     ).stdout
     if len(wav) < 3200:
         raise HTTPException(422, "录音过短，无法转写")
     if len(wav) > CLOUD_ASR_SECONDS * 32000 + 128:
-        raise HTTPException(413, "这段录音超过 3 分钟，请分段后再转写")
+        raise HTTPException(413, audio_duration.LIMIT_DETAIL)
     # ffmpeg 输出到 pipe 时长度占位为 ff ff ff ff，修复 RIFF/data 长度。
     data_offset = 12
     while data_offset + 8 <= len(wav):
@@ -226,14 +227,16 @@ async def audio(request: Request):
         if len(buf) + len(chunk) > 100 * 1024 ** 2:
             raise HTTPException(413, "仅支持 100 MB 以内的录音")
         buf.extend(chunk)
+    content = bytes(buf)
+    await run_in_threadpool(audio_duration.validate, content)
     strategy = os.environ.get("ECHO_ASR", "local").strip().lower()
     if strategy not in {"local", "cloud"}:
         raise HTTPException(503, "暂时无法转写，原音已保留")
     if strategy == "cloud":
         account = getattr(request.state, "echo_account", None)
         bucket = str(account["id"]) if account else "loopback"
-        return await run_in_threadpool(run_cloud_asr, bytes(buf), bucket)
-    return await run_in_threadpool(transcribe, bytes(buf))
+        return await run_in_threadpool(run_cloud_asr, content, bucket)
+    return await run_in_threadpool(transcribe, content)
 
 
 @router.post("/api/live")

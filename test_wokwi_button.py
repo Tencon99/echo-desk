@@ -1,17 +1,22 @@
 from pathlib import Path
+import pytest
 import contextlib
 import io
 import sys
 import types
 
 
-def test_hold_release_and_bounce(monkeypatch, tmp_path):
+@pytest.mark.parametrize("long_hold", [False, True])
+def test_hold_release_and_bounce(monkeypatch, tmp_path, long_hold):
     now = 0
     class TestDone(Exception):
         pass
     # Each complete press-release gesture should start and then stop once.
     edges = {10:0, 12:1, 14:0, 160:1, 162:0, 164:1,
              430:0, 432:1, 434:0, 510:1, 512:0, 514:1}
+    if long_hold:
+        edges={10:0, 131000:1}
+    limit=131050 if long_hold else 600
     class Pin:
         IN, OUT, PULL_UP = range(3)
         def __init__(self, *args, **kwargs):
@@ -24,9 +29,12 @@ def test_hold_release_and_bounce(monkeypatch, tmp_path):
     def sleep_ms(duration):
         nonlocal now
         now += duration
-        if now > 600:
+        if now > limit:
             raise TestDone
+    def missing_file(_):
+        raise FileNotFoundError
     fake_os = types.SimpleNamespace(
+        stat=missing_file, remove=missing_file,
         mkdir=lambda name: (tmp_path / name.lstrip("/")).mkdir(),
         listdir=lambda name: [p.name for p in (tmp_path / name.lstrip("/")).iterdir()],
     )
@@ -45,8 +53,12 @@ def test_hold_release_and_bounce(monkeypatch, tmp_path):
             exec(Path("simulator/micropython/main.py").read_text(), {"print": signal, "open": lambda name, mode: open(tmp_path / name.lstrip("/"), mode)})
         except TestDone:
             pass
-    assert [event for _,event in seen] == ["ECHO/1 READY","ECHO/1 START","ECHO/1 STOP","ECHO/1 START","ECHO/1 STOP"]
-    assert [t for t,_ in seen] == [0,40,190,460,540]
+    non_heartbeat=[(t,event) for t,event in seen if event!="ECHO/1 PING"]
+    if long_hold:
+        assert non_heartbeat == [(0,"ECHO/1 READY"),(36,"ECHO/1 START"),(120036,"ECHO/1 STOP")]
+    else:
+        assert [event for _,event in non_heartbeat] == ["ECHO/1 READY","ECHO/1 START","ECHO/1 STOP","ECHO/1 START","ECHO/1 STOP"]
+        assert [t for t,_ in non_heartbeat] == [0,40,190,460,540]
 
 
 def test_board_samples_only_actual_recording_interval(tmp_path):
@@ -66,18 +78,19 @@ def test_board_samples_only_actual_recording_interval(tmp_path):
     (tmp_path / "outbox").mkdir()
     confined = lambda name: tmp_path / name.lstrip("/")
     local_os = SimpleNamespace(urandom=os.urandom, rename=lambda a,b: os.rename(confined(a),confined(b)),
-                               remove=lambda a: os.remove(confined(a)), listdir=lambda a: os.listdir(confined(a)))
-    ctx = {"os": local_os, "hexlify": __import__("binascii").hexlify, "pack": struct.pack, "unpack": struct.unpack, "b2a_base64": __import__("binascii").b2a_base64,
+                               remove=lambda a: os.remove(confined(a)), listdir=lambda a: os.listdir(confined(a)),
+                               statvfs=lambda _: (4096,0,0,0,500))
+    ctx = {"MAX_RECORD_MS":120000, "PCM_BYTES_PER_MS":16, "FLASH_RESERVE":32768, "os": local_os, "hexlify": __import__("binascii").hexlify, "pack": struct.pack, "unpack": struct.unpack, "b2a_base64": __import__("binascii").b2a_base64,
            "open": lambda name, mode: open(tmp_path / name.lstrip("/"), mode)}
     exec(compile(ast.Module(body=[node], type_ignores=[]), "board", "exec"), ctx)
-    for seconds in (2, 7):
+    for seconds in (2, 7, 120, 123):
         m = ctx["SimulatedMic"]()
         m.start()
         for t in range(0, seconds * 1000 + 1, 20):
             m.sample_until(t)
         rid = m.save()
         assert m.pending() == [rid]
-        assert not (tmp_path / "take.pcm").exists()
+        assert not (tmp_path / "outbox" / "partial").exists()
         restored = ctx["SimulatedMic"]()
         sink = io.StringIO()
         with contextlib.redirect_stdout(sink):
@@ -90,6 +103,7 @@ def test_board_samples_only_actual_recording_interval(tmp_path):
         assert lines[0] == "ECHO/1 AUDIO BEGIN " + rid and lines[-1] == "ECHO/1 AUDIO END " + rid
         assert max(map(len, lines)) <= 600
         with wave.open(io.BytesIO(b"".join(base64.b64decode(line[11:]) for line in lines[1:-1]))) as result:
+            seconds = min(seconds, 120)
             assert result.getnframes() == seconds * 8000
             expected = b"\x01\x02" * (min(seconds, 5) * 8000) + b"\0" * (max(0, seconds - 5) * 16000)
             assert result.readframes(result.getnframes()) == expected

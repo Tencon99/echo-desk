@@ -199,6 +199,17 @@ void main() {
                 headers: headers,
               );
               expect(jsonDecode(quota.body)['remaining'], zero ? 0 : 9);
+              if (Platform.environment['ECHO_TEST_DURABLE_JOBS'] == '1') {
+                final job = await http.get(
+                  origin.resolve('/api/recordings/$id/processing'),
+                  headers: headers,
+                );
+                expect(job.statusCode, zero ? 404 : 200);
+                if (!zero) {
+                  expect(jsonDecode(job.body)['status'], 'done');
+                  expect(jsonDecode(job.body)['attempts'], 1);
+                }
+              }
               final stored = await http.get(
                 origin.resolve('/api/recordings/$id/audio'),
                 headers: {...headers, 'X-Echo-Upload': '1'},

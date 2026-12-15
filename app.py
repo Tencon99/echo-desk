@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from planner import plan
 import notes
 import recordings
+import audio_jobs
 from cloud import router
 from agent_runner import init_agent, left, make_agent_router
 from related import make_router
@@ -31,6 +32,7 @@ PILOT_ENABLED = os.getenv("ECHO_PILOT") == "1"
 PILOT_SCHEMA = re.compile(r"^pilot_[0-9a-f]{32}$")
 account_scope = ContextVar("echo_pilot_account", default=None)
 DEVICE_WRITES = re.compile(r"^/api/recordings/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:/transcript)?$", re.I)
+DEVICE_JOB = re.compile(r"^/api/recordings/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/processing$", re.I)
 DEVICE_CALLS = {("POST","/api/device/status"), ("POST","/api/audio"),
                 ("POST","/api/agent/execute"), ("GET","/api/agent/quota")}
 
@@ -65,6 +67,7 @@ def initialize_workspace(db):
     init_agent(db)
     notes.init_notes(db)
     recordings.init_recordings(db)
+    audio_jobs.init_jobs(db)
 
 
 def provision_pilot_schema(db, schema):
@@ -106,7 +109,10 @@ class PilotBoundary:
         device_key = rq.headers.get("x-echo-device-key")
         if device_key is not None:
             # 专用设备凭据仅用于收音链路，不可读笔记、管理配额或操作网页登录。
-            if (rq.method,path) not in DEVICE_CALLS and not (rq.method=="PUT" and DEVICE_WRITES.fullmatch(path)):
+            if (rq.method,path) not in DEVICE_CALLS and not (
+                (rq.method=="PUT" and DEVICE_WRITES.fullmatch(path)) or
+                (rq.method in {"GET","POST"} and DEVICE_JOB.fullmatch(path))
+            ):
                 return await JSONResponse({"detail":"设备凭据不能调用此接口"},status_code=403)(scope,receive,no_store)
             try:
                 account = await run_in_threadpool(resolve_device, rq, connect_public)
@@ -150,6 +156,7 @@ async def lifespan(app):
                         raise RuntimeError("无效的试点数据范围")
                     db.execute(sql.SQL("SET LOCAL search_path TO {}, pg_catalog").format(sql.Identifier(schema)))
                     recordings.migrate_recording_deletions(db)
+                    audio_jobs.init_jobs(db)
                 db.execute("SET LOCAL search_path TO public, pg_catalog")
 
             else:
@@ -164,6 +171,7 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 app.include_router(router)
 app.include_router(recordings.routes(connect, pilot=PILOT_ENABLED))
+app.include_router(audio_jobs.routes(connect))
 app.include_router(notes.routes(connect))
 app.include_router(make_agent_router(connect, pilot=PILOT_ENABLED))
 if PILOT_ENABLED:

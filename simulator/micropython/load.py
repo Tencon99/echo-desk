@@ -9,7 +9,7 @@ import time
 import serial
 
 
-EVENTS = {b"ECHO/1 READY", b"ECHO/1 START", b"ECHO/1 STOP", b"ECHO/1 PING"}
+EVENTS = {b"ECHO/1 READY", b"ECHO/1 START", b"ECHO/1 STOP", b"ECHO/1 PING", b"ECHO/1 STORAGE ERROR"}
 
 
 # 非自启模式：进入 MicroPython 原始 REPL，通过模拟串口执行主脚本。

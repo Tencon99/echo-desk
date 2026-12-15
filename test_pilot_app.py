@@ -9,6 +9,7 @@ pytestmark = pytest.mark.skipif(os.getenv("ECHO_PILOT") != "1", reason="独立�
 
 
 def test_account_and_quota_isolation_through_app(tmp_path, monkeypatch):
+    monkeypatch.setattr("audio_duration.validate", lambda _: None)  # 传输 / 权限测试使用非媒体占位样本。
     import app as project
     monkeypatch.setenv("ECHO_DATA", str(tmp_path / "isolated"))
     monkeypatch.setenv("ECHO_ADMIN_TOKEN", "isolated-admin-authorization-for-test")

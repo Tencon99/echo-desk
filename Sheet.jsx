@@ -1,3 +1,4 @@
+import {getVoiceProcessing, processingErrors, processingStages, queueVoiceProcessing} from "./VoiceProcessing";
 import Knowledge from "./Knowledge";
 import React, { useRef, useState, useEffect } from "react";
 import Related from "./Related";
@@ -64,33 +65,53 @@ function OrganizeSavedVoice({voice, account, remaining, onChanged}) {
   const [error, warn] = useState("");
   const active = useRef(null);
   useEffect(() => () => active.current?.abort(), []);
+  const failed = ["failed","error","quota_exhausted"].includes(voice.stage);
+  const projected = typeof voice.processing_retryable === "boolean";
+  const [loadedDetails, setDetails] = useState(null);
+  const details = projected ? {
+    status:voice.processing_status, error:voice.processing_error, retryable:voice.processing_retryable,
+  } : loadedDetails;
+  const [lookupProblem, setLookupProblem] = useState(false);
+  const [revision, recheck] = useState(0);
+  const refresh = useRef(onChanged);
+  refresh.current = onChanged;
+  const pending = Boolean(processingStages[voice.stage]);
+  useEffect(() => {
+    if (!pending || typeof EventSource !== "function") return;
+    const stream = new EventSource("/api/recordings/" + encodeURIComponent(voice.id) + "/processing/events");
+    let last = voice.stage;
+    stream.onmessage = event => {
+      try {
+        const next = JSON.parse(event.data);
+        if (next.id !== voice.id || !["queued","transcribing","summarizing","done","failed"].includes(next.status) || next.status === last) return;
+        last = next.status;
+        refresh.current();
+        if (last === "done" || last === "failed") stream.close();
+      } catch {}
+    };
+    // 列表轮询仍可恢复状态，事件流断开时无需重复提交。
+    stream.onerror = () => stream.close();
+    return () => stream.close();
+  }, [pending, voice.id, account.id]);
+  useEffect(() => {
+    if (!failed || projected) {setDetails(null);return;}
+    const status = new AbortController();
+    setLookupProblem(false);
+    setDetails(null);
+    getVoiceProcessing(voice.id, account, status.signal).then(result => {
+      if (!status.signal.aborted) setDetails(result);
+    }).catch(() => {if (!status.signal.aborted) setLookupProblem(true);});
+    return () => status.abort();
+  }, [failed, projected, voice.id, account.id, revision]);
   async function organize() {
-    if (active.current || remaining === 0) return;
+    if (active.current || remaining === 0 || (failed && !details?.retryable)) return;
     const control = new AbortController();
     active.current = control;
     warn("");
-    const request = async (path, method, body, type) => {
-      const res = await fetch("/api/" + path, {method,body,cache:"no-store",signal:control.signal,
-        headers:{"X-Echo-Upload":"1","X-Echo-Account":account.id,...(type ? {"Content-Type":type} : {})}});
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw Error(typeof data.detail==="string" ? data.detail : "暂时无法整理，请重试。");
-      }
-      return res;
-    };
-    const path = "recordings/" + encodeURIComponent(voice.id);
     try {
-      let transcript = voice.transcript;
-      if (!transcript) {
-        setPhase("正在转写…");
-        const audio = await (await request(path+"/audio","GET")).blob();
-        const reply = await (await request("audio","POST",audio,audio.type)).json();
-        transcript = reply.transcript?.trim();
-        if (!transcript) throw Error("没听清录音里的内容，原音仍可回放。");
-        await request(path+"/transcript","PUT",JSON.stringify({text:transcript}),"application/json");
-      }
-      setPhase("正在整理…");
-      await request("agent/execute","POST",JSON.stringify({id:voice.id,text:transcript}),"application/json");
+      setPhase("正在启动整理…");
+      const job = await queueVoiceProcessing(voice.id, account, control.signal, failed);
+      if (job.status === "failed") throw Error(processingErrors[job.error] || "整理未完成，请重试。");
       onChanged();
     } catch(e) {
       if (!control.signal.aborted) {warn(e.message);onChanged();}
@@ -99,9 +120,15 @@ function OrganizeSavedVoice({voice, account, remaining, onChanged}) {
       if (!control.signal.aborted) setPhase("");
     }
   }
+  const stage = phase || processingStages[voice.stage] || (failed && processingStages[details?.status]);
   return <div className="saved-voice-organize">
-    <button type="button" disabled={!!phase || remaining === 0} onClick={organize}>{phase || (error ? "重试整理" : "整理这条便签")}</button>
-    {phase && <small role="status">{phase}</small>}
+    {stage ? <small role="status">{stage}</small> :
+      failed && !details ? (lookupProblem ?
+        <button type="button" onClick={()=>recheck(n=>n+1)}>重查状态</button> :
+        <small role="status">正在查看处理状态…</small>) :
+      (!failed || details.retryable) &&
+        <button type="button" disabled={remaining === 0} onClick={organize}>{error || failed ? "重试整理" : "整理这条便签"}</button>}
+    {failed && details?.error && processingErrors[details.error] && <small>{processingErrors[details.error]}</small>}
     {error && <p role="alert">{error}</p>}
     {remaining === 0 && <small>今日整理次数已用完。原音仍可播放。</small>}
   </div>;
@@ -172,9 +199,9 @@ export function Sheet({
           {!voiceItem.audio_available && voiceItem.transcript && <details><summary>转写原文</summary><p>{voiceItem.transcript}</p></details>}
           {account && voiceItem.from_device === false && voiceItem.audio_available && !voiceItem.summary &&
             <OrganizeSavedVoice voice={voiceItem} account={account} remaining={remaining} onChanged={voiceChanged}/>}
-          {voiceItem.stage === "error" && <p>处理未完成。{voiceItem.audio_available ? "可回放原音。" : "尚未收到原音。"}</p>}
+          {["error","failed"].includes(voiceItem.stage) && <p>处理未完成。{voiceItem.audio_available ? "可回放原音。" : "尚未收到原音。"}</p>}
           {voiceItem.stage === "quota_exhausted" && <p>今日整理次数已用完。</p>}
-          {["saving","transcribing","summarizing"].includes(voiceItem.stage) && <p role="status">正在处理，完成后会显示在这里。</p>}
+          {["saving","queued","transcribing","summarizing"].includes(voiceItem.stage) && (!account || voiceItem.from_device !== false) && <p role="status">正在处理，完成后会显示在这里。</p>}
         </>}
         {note && <>
         {!voiceItem && (note.voice?.summary === note.body ? <div className="voice-note-summary"><h3>摘要</h3><p>{note.body}</p></div> : <p>{note.body}</p>)}

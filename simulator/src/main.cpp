@@ -3,7 +3,7 @@
 constexpr int BUTTON = 27;
 constexpr int LED = 26;
 constexpr uint32_t DEBOUNCE_MS = 40;
-constexpr uint32_t MAX_RECORD_MS = 25000;
+constexpr uint32_t MAX_RECORD_MS = 120000;
 bool raw = HIGH, stable = HIGH, recording = false;
 uint32_t changed = 0, started = 0;
 void record(bool on) {
@@ -25,7 +25,8 @@ void loop() {
   if (next != raw) { raw = next; changed = now; }
   if (stable != raw && uint32_t(now - changed) >= DEBOUNCE_MS) {
     stable = raw;
-    if (!stable) record(!recording);
+    if (!stable && !recording) record(true);
+    else if (stable && recording) record(false);
   }
   if (recording && uint32_t(now - started) >= MAX_RECORD_MS) record(false);
   delay(2);

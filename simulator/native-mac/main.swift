@@ -103,7 +103,7 @@ final class RecorderWindow: NSObject, NSApplicationDelegate {
     // 读取消费一次的桥接命令；守住授权、单次时长和应用退出的边界。
     func poll() {
         guard Date() < end && FileManager.default.fileExists(atPath:dir.path) else { NSApp.terminate(nil); return }
-        if recorder != nil && Date().timeIntervalSince(started) >= 26 { stop() }
+        if recorder != nil && Date().timeIntervalSince(started) >= 120 { stop() }
         let control=dir.appendingPathComponent("command")
         guard let request=try? String(contentsOf:control,encoding:.utf8) else { return }
         try? FileManager.default.removeItem(at:control)
@@ -122,7 +122,7 @@ final class RecorderWindow: NSObject, NSApplicationDelegate {
                     AVNumberOfChannelsKey:1, AVLinearPCMBitDepthKey:16,
                     AVLinearPCMIsBigEndianKey:false, AVLinearPCMIsFloatKey:false
                 ])
-                guard r.record(forDuration:27) else { stateLabel("录音未能启动","error"); return }
+                guard r.record(forDuration:120) else { stateLabel("录音未能启动","error"); return }
                 started=Date()
                 recorder=r
                 stateLabel("正在录音，松手停止","recording")

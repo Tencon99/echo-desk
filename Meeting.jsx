@@ -1,3 +1,4 @@
+import {createRecorderLimit, maxVoiceMs, readVoiceDuration, voiceLimitMessage, voiceLimitReached} from "./VoiceLimit.mjs";
 import Live from "./Live";
 import React, { useEffect, useState, useRef } from "react";
 import { Mic, FolderOpen, NotebookPen } from "lucide-react";
@@ -258,6 +259,19 @@ export default function Meeting({
   const quotaEmpty = remaining === 0;
   const [starting, setStarting] = useState(false);
   const startingNow = useRef(false);
+  const recordingLimit = useRef(null), currentRecorder = useRef(null), fileChecking = useRef(false);
+  const [checkingFile, setCheckingFile] = useState(false);
+  const [cappedMessage, setCappedMessage] = useState("");
+  useEffect(() => {
+    const check = () => recordingLimit.current?.check();
+    document.addEventListener("visibilitychange",check);
+    return () => {
+      document.removeEventListener("visibilitychange",check);
+      recordingLimit.current?.dispose();
+      if (currentRecorder.current && currentRecorder.current.state !== "inactive")
+        currentRecorder.current.stop();
+    };
+  }, []);
   const picker = useRef(null);
   const [elapsed, tick] = useState(0),
     [transcribing, trans] = useState(false);
@@ -267,14 +281,17 @@ export default function Meeting({
     return () => clearInterval(timer);
   }, [rec, paused]);
   async function importAudio(file) {
-    if (!file) return;
+    if (!file || fileChecking.current || startingNow.current || recordingNow.current) return;
     warn("");
     show(null);
     if (!/\.(mp3|m4a|wav|ogg|aac|flac|webm)$/i.test(file.name) || !file.size)
       return warn("请选择可以播放的音频文件");
     if (file.size > 104857600)
       return warn("音频太大，请选择 100 MB 以内的文件");
+    fileChecking.current = true; setCheckingFile(true);
     try {
+      const duration = await readVoiceDuration(file);
+      if (duration !== null && duration > maxVoiceMs) return warn(voiceLimitMessage + "请先裁剪音频。");
       const id = crypto.randomUUID(),
         tx = (await db).transaction(["clips", "parts"], "readwrite");
       tx.objectStore("clips").put(
@@ -293,7 +310,7 @@ export default function Meeting({
       void drain();
     } catch {
       warn("导入失败，请检查可用空间后重试");
-    }
+    } finally { fileChecking.current=false; setCheckingFile(false); }
   }
   async function reload() {
     const local = await (await db).getAll("clips");
@@ -315,9 +332,10 @@ export default function Meeting({
     reload().catch(() => warn("浏览器无法保存录音，请检查存储权限"));
   }, []);
   async function record() {
-    if (startingNow.current || recordingNow.current || active.current) return;
+    if (startingNow.current || recordingNow.current || active.current || fileChecking.current) return;
     startingNow.current = true;
     setStarting(true);
+    setCappedMessage("");
     let stream;
     try {
       warn("");
@@ -325,6 +343,13 @@ export default function Meeting({
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const r = new MediaRecorder(stream),
         clip = { id: crypto.randomUUID(), time: Date.now(), type: r.mimeType };
+      let capped = false;
+      const governor = createRecorderLimit(() => {
+        if (r.state === "inactive") return;
+        capped = true; r.stop();
+      });
+      recordingLimit.current = governor;
+      currentRecorder.current = r;
       let index = 0,
         writes = Promise.resolve();
       r.ondataavailable = (e) => {
@@ -342,7 +367,9 @@ export default function Meeting({
         });
       };
       r.onstop = async () => {
-        const automatic = autoNow.current && quotaRef.current !== 0 && navigator.onLine;
+        governor.dispose();
+        recordingLimit.current = null; currentRecorder.current = null;
+        const automatic = !capped && autoNow.current && quotaRef.current !== 0 && navigator.onLine;
         stream.getTracks().forEach((t) => t.stop());
         try {
           await writes;
@@ -358,6 +385,7 @@ export default function Meeting({
               },
               clip.id,
             );
+            if (capped) setCappedMessage(`${voiceLimitReached} 录音已保存。`);
           } else warn("未收到音频");
         } catch {
           warn("未保存全部录音，请导出已保存的部分");
@@ -370,10 +398,12 @@ export default function Meeting({
         }
       };
       r.start(2000);
+      governor.resume();
       recordingNow.current = true;
       tick(0);
       setRec(r);
     } catch {
+      recordingLimit.current?.dispose();
       stream?.getTracks().forEach((t) => t.stop());
       warn("无法录音，请检查浏览器麦克风权限");
     } finally {
@@ -566,13 +596,13 @@ export default function Meeting({
             </b>
             <button
               onClick={() => {
-                paused ? rec.resume() : rec.pause();
-                pause(!paused);
+                if (paused && rec.state === "paused") { rec.resume(); recordingLimit.current?.resume(); pause(false); }
+                else if (!paused && rec.state === "recording") { recordingLimit.current?.pause(); rec.pause(); pause(true); }
               }}
             >
               {paused ? "继续录音" : "暂停录音"}
             </button>
-            <button className="alert" onClick={() => rec.stop()}>
+            <button className="alert" onClick={() => {if (rec.state !== "inactive") rec.stop();}}>
               结束并保存
             </button>
           </>
@@ -581,7 +611,7 @@ export default function Meeting({
             {!nativeDevice && <button
               className="record"
               onClick={record}
-              disabled={starting || !!phase}
+              disabled={starting || !!phase || checkingFile}
             >
               <Mic size={18} />
               开始录音
@@ -596,10 +626,11 @@ export default function Meeting({
                 e.target.value = "";
               }}
             />
-            <button onClick={() => picker.current.click()}>
+            <button disabled={starting || checkingFile} onClick={() => picker.current.click()}>
               <FolderOpen size={18} />
               导入音频
             </button>
+            <small>{checkingFile ? "正在读取音频…" : voiceLimitMessage}</small>
           </>
         )}
         <button
@@ -614,6 +645,7 @@ export default function Meeting({
             : "整理摘要与待办"}
         </button>
       </div>
+      {cappedMessage && <small role="status">{cappedMessage}</small>}
       {quotaEmpty && <div className="record-auto quota-empty" role="status">
         <b>今日智能整理次数已用完</b>
         <small>仍可录音、保存、回放和转写。明天 00:00（北京时间）恢复，也可联系管理员补充次数。</small>

@@ -1,3 +1,4 @@
+import {enqueueVoiceProcessing} from '../voice-processing.mjs';
 import { mkdir, readFile, writeFile, rename, unlink, lstat, readdir, open } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
@@ -5,7 +6,8 @@ import { join, isAbsolute } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const ID = /^[a-f0-9-]{36}$/;
-const MAX_WAV = 2 * 1024 * 1024;
+const MAX_RECORD_MS = 120_000;
+const MAX_WAV = 4 * 1024 * 1024;
 
 async function openSpool(dir, origin, deviceHeaders) {
   if(!isAbsolute(dir))throw Error('本机录音队列必须配置绝对路径');
@@ -67,7 +69,7 @@ export async function nativeBridge({ origin, work, report, fixture, summarize, d
   async function request(path,method,body,mime) {
     const r=await fetch(origin+path,{method,body,headers:{'X-Echo-Upload':'1','Content-Type':mime,...deviceHeaders},redirect:'error',
       signal:AbortSignal.any([aborter.signal,AbortSignal.timeout(240000)])});
-    if(!r.ok) throw Object.assign(Error(path+': '+r.status),{status:r.status});
+    if(!r.ok) throw Object.assign(Error(path+': '+r.status),{status:r.status,response:r});
     return r;
   }
   let active, timer, job, uploadJob, retryTimer, closed=false, stage='mic_required';
@@ -107,6 +109,12 @@ export async function nativeBridge({ origin, work, report, fixture, summarize, d
       const row='/api/recordings/'+entry.recording_id;
       await publish('saving',meta);
       await request(row+'?captured='+encodeURIComponent(entry.captured),'PUT',wav,'audio/wav');
+      if(entry.summarize&&!entry.transcript&&await enqueueVoiceProcessing(request,row)){
+        if(spool)await spool.remove(entry.recording_id);
+        retries.delete(entry.recording_id);
+        if(!active)await publish('ready').catch(()=>{});
+        return; // The accepted server job owns further processing and retries.
+      }
       await publish('transcribing',meta);
       if(!entry.transcript){
         const {transcript}=await (await request('/api/audio','POST',wav,'audio/wav')).json();
@@ -199,7 +207,7 @@ export async function nativeBridge({ origin, work, report, fixture, summarize, d
       }
       active={recording_id:randomUUID(),captured};
       await publish('recording');
-      timer=setTimeout(()=>void stop(),26000);
+      timer=setTimeout(()=>void stop(),MAX_RECORD_MS);
     },
     // 断线取消尚未结束的录音；已经开始同步的任务可以继续。
     async disconnect(){

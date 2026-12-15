@@ -11,6 +11,8 @@ import 'package:uuid/uuid.dart';
 import 'package:record/record.dart';
 import 'pilot_capture.dart';
 import 'pilot_device_relay.dart';
+import 'pilot_processing.dart';
+import 'recording_deadline.dart';
 import 'quota_updates.dart';
 import 'quota_pilot_device.dart';
 
@@ -52,10 +54,16 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
   String voiceError = '';
   bool voiceLoaded = false;
   final deleting = <String>{};
-  static const processingStages = {'saving', 'transcribing', 'summarizing'};
+  static const processingStages = {
+    'saving',
+    'queued',
+    'transcribing',
+    'summarizing',
+  };
   int _voiceRequest = 0;
   AudioRecorder? phoneRecorder;
-  Timer? captureLimit, retryUploads;
+  final captureLimit = RecordingDeadline();
+  Timer? retryUploads;
   bool capturing = false, changingCapture = false, syncingCaptures = false;
   bool captureForeground = true;
   bool organizeCapture = true;
@@ -108,7 +116,7 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
     device?.stop();
     retryUploads?.cancel();
     relayPolling?.cancel();
-    captureLimit?.cancel();
+    captureLimit.cancel();
     unawaited(phoneRecorder?.dispose());
     unawaited(playComplete?.cancel());
     unawaited(
@@ -125,6 +133,7 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     captureForeground = state == AppLifecycleState.resumed;
     if (captureForeground) {
+      captureLimit.check();
       quota?.start();
       device?.start();
       if (cookie != null) {
@@ -210,8 +219,23 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
       unawaited(loadNotes());
       unawaited(readCaptures());
       retryUploads?.cancel();
-      retryUploads = Timer.periodic(const Duration(seconds: 25), (_) {
-        unawaited(syncCaptures());
+      retryUploads = Timer.periodic(const Duration(seconds: 7), (timer) {
+        if (!captureForeground) return;
+        if (timer.tick % 4 == 0 ||
+            captures.any(
+              (item) =>
+                  item.usesServer &&
+                  item.status == 'queued' &&
+                  (item.serverStatus != 'failed' || item.retryRequested),
+            )) {
+          unawaited(syncCaptures());
+        }
+        if (timer.tick % 4 == 0 ||
+            voiceNotes.any(
+              (note) => processingStages.contains(note['stage']),
+            )) {
+          unawaited(loadVoiceNotes());
+        }
       });
     } catch (_) {
       if (mounted && token == generation) {
@@ -808,6 +832,9 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
   String stageLabel(Object? stage) => switch (stage) {
     'recording' => '录音中',
     'saving' => '正在上传',
+    'queued' => '等待整理',
+    'done' => '已同步',
+    'failed' => '未完成',
     'transcribing' => '正在转写',
     'summarizing' => '正在整理',
     'saved' => '已同步',
@@ -1045,7 +1072,7 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
     }
   }
 
-  Future<void> toggleCapture() async {
+  Future<void> toggleCapture({bool hitLimit = false}) async {
     final scope = accountId;
     if (scope == null || changingCapture) return;
     final turn = generation;
@@ -1056,7 +1083,7 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
     final recorder = phoneRecorder ??= AudioRecorder();
     try {
       if (capturing) {
-        captureLimit?.cancel();
+        captureLimit.cancel();
         final path = await recorder.stop();
         if (!mounted || turn != generation) return;
         setState(() => capturing = false);
@@ -1066,7 +1093,12 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
           setState(() => captureNotice = '没有录到声音，请重试。');
           return;
         }
-        final item = PilotCapture(File(path));
+        final file = File(path);
+        final trimmed = await enforceWavDuration(file);
+        if (!mounted || turn != generation) return;
+        if (hitLimit || trimmed)
+          setState(() => captureNotice = '这条录音已满 2 分钟，自动保存。');
+        final item = PilotCapture(file);
         if (organizeCapture) item.job.enable(item.id);
         await readCaptures();
         unawaited(syncCaptures());
@@ -1095,9 +1127,8 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
             capturePlaying = null;
             playing = null;
           });
-          // 单声道 16k PCM 10 分钟约 19 MB，不超过试点网关限制。
-          captureLimit = Timer(const Duration(minutes: 10), () {
-            unawaited(toggleCapture());
+          captureLimit.start(() {
+            if (mounted && capturing) unawaited(toggleCapture(hitLimit: true));
           });
         }
       }
@@ -1136,6 +1167,7 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
       String content = 'application/json',
       List<int>? audio,
       Object? json,
+      bool processing = false,
     }) async {
       if (!active()) throw StateError('会话已切换');
       final uri = endpoint(path);
@@ -1157,7 +1189,16 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
             .timeout(const Duration(seconds: 130));
         if (!active()) throw StateError('会话已切换');
         if (r.statusCode == 401) logout();
-        if (r.statusCode != 200) throw HttpException('录音同步失败', uri: uri);
+        if (processing && r.statusCode == 404) {
+          final body = jsonDecode(r.body);
+          if (body is Map && body['detail'] == 'Not Found') {
+            throw const PilotProcessingUnavailable();
+          }
+          if (method == 'GET') return {};
+        }
+        if (r.statusCode != 200 && !(processing && r.statusCode == 202)) {
+          throw HttpException('录音同步失败', uri: uri);
+        }
         return Map<String, dynamic>.from(jsonDecode(r.body) as Map);
       } finally {
         client.close();
@@ -1169,7 +1210,9 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
       for (final item in pending.reversed) {
         if (!active()) break;
         if (item.status != 'queued') continue;
+        if (item.serverStatus == 'failed' && !item.retryRequested) continue;
         if (item.isUploaded &&
+            !item.usesServer &&
             !unlimited &&
             (remaining == null || remaining == 0))
           continue;
@@ -1188,6 +1231,21 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
                 content: 'audio/wav',
                 audio: await item.clip.readAsBytes(),
               );
+            },
+            processOnServer: (id, {required submit, retry = false}) async {
+              final response = await relay(
+                submit ? 'POST' : 'GET',
+                'recordings/$id/processing',
+                json: submit ? {if (retry) 'retry': true} : null,
+                processing: true,
+              );
+              if (response.isEmpty) return null;
+              final snapshot = PilotProcessingSnapshot.fromJson(id, response);
+              final balance = snapshot.remaining;
+              if (balance != null && mounted && turn == generation) {
+                setState(() => remaining = balance);
+              }
+              return snapshot;
             },
             transcribe: (file) async =>
                 (await relay(
@@ -1272,6 +1330,7 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
         icon: Icon(capturing ? Icons.stop : Icons.mic_none),
         label: Text(capturing ? '结束并保存' : '录一条语音便签'),
       ),
+      const Text('单条录音最长 2 分钟'),
       SwitchListTile(
         contentPadding: EdgeInsets.zero,
         value: organizeCapture,
@@ -1297,24 +1356,47 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
               context,
             ).formatShortDate(item.clip.lastModifiedSync()),
           ),
-          subtitle: Text(
-            item.status == 'queued'
-                ? (item.isUploaded ? '录音已同步 · 等待整理' : '等待同步')
-                : '保存在本机',
-          ),
-          trailing: TextButton(
-            onPressed: () {
-              if (item.status == 'queued') {
-                item.job.disable();
-              } else {
-                item.job.resume();
-                item.job.enable(item.id);
-                unawaited(syncCaptures());
-              }
-              setState(() {});
-            },
-            child: Text(item.status == 'queued' ? '暂停同步' : '联网后整理'),
-          ),
+          subtitle: Text(switch (item.serverStatus) {
+            'queued' => '已同步 · 等待处理',
+            'transcribing' => '正在转写',
+            'summarizing' => '正在整理',
+            'failed' when item.serverError == 'quota_exhausted' =>
+              '录音已同步 · 等待整理额度',
+            'failed' when item.serverError == 'no_speech' => '没听清这条录音，可回放确认',
+            'failed' => '整理未完成，录音仍可回放',
+            _ =>
+              item.status == 'queued'
+                  ? (item.isUploaded ? '录音已同步 · 等待整理' : '等待同步')
+                  : '保存在本机',
+          }),
+          trailing: item.usesServer
+              ? (item.serverStatus == 'failed' && item.serverRetryable
+                    ? TextButton(
+                        onPressed:
+                            item.retryRequested ||
+                                (!unlimited && (remaining ?? 0) == 0)
+                            ? null
+                            : () {
+                                item.requestRetry();
+                                setState(() {});
+                                unawaited(syncCaptures());
+                              },
+                        child: const Text('重新整理'),
+                      )
+                    : null)
+              : TextButton(
+                  onPressed: () {
+                    if (item.status == 'queued') {
+                      item.job.disable();
+                    } else {
+                      item.job.resume();
+                      item.job.enable(item.id);
+                      unawaited(syncCaptures());
+                    }
+                    setState(() {});
+                  },
+                  child: Text(item.status == 'queued' ? '暂停同步' : '联网后整理'),
+                ),
         ),
     ],
   );

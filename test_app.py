@@ -42,6 +42,7 @@ def test_old_organize_cannot_bypass_quota():
 
 
 def test_local_audio(monkeypatch):
+    monkeypatch.setattr("audio_duration.validate", lambda _: None)  # 传输 / 权限测试使用非媒体占位样本。
     import cloud
     from types import SimpleNamespace
     class Local:

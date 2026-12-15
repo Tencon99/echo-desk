@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 from hmac import compare_digest
 import os
+import audio_duration
 from time import monotonic
 from typing import Literal
 from uuid import UUID, uuid5
@@ -198,15 +199,22 @@ def routes(connect, pilot=False):
                 j.id IS NOT NULL AS from_device, r.source,
                 r.transcript, a.result->>'summary' AS summary, a.result->'todos' AS todos,
                 CASE WHEN a.id IS NOT NULL THEN 'saved'
+                     WHEN q.status='queued' THEN 'queued'
+                     WHEN q.status IN ('transcribing','summarizing') THEN q.status
+                     WHEN q.status='done' THEN 'saved'
+                     WHEN q.status='failed' AND q.error='quota_exhausted' THEN 'quota_exhausted'
+                     WHEN q.status='failed' THEN 'error'
                      WHEN j.stage IN ('saving','transcribing','summarizing')
                         AND j.updated_at < now()-interval '5 minutes' THEN 'error'
                      ELSE coalesce(j.stage,'saved') END AS stage,
+                q.status AS processing_status, q.error AS processing_error, q.retryable AS processing_retryable,
                 (SELECT n.id FROM jsonb_array_elements_text(coalesce(a.result->'ids','[]'::jsonb))
                     WITH ORDINALITY item(id, position)
                  JOIN entries n ON n.id::text=item.id AND n.tool='note'
                  ORDER BY item.position LIMIT 1) AS note_id
                 FROM board_voice_jobs j FULL JOIN recordings r ON j.id=r.id
                 LEFT JOIN agent_runs a ON a.id=r.id AND a.state='done'
+                LEFT JOIN audio_jobs q ON q.id=r.id
                 WHERE j.deleted_at IS NULL
                 ORDER BY coalesce(j.captured,r.captured) DESC""").fetchall()
         return JSONResponse(jsonable_encoder(rows), headers={"Cache-Control": "no-store"})
@@ -258,7 +266,9 @@ def routes(connect, pilot=False):
             buf.extend(chunk)
         if not buf:
             raise HTTPException(422, "未收到录音")
-        await run_in_threadpool(persist, rec_id, bytes(buf), mime, captured, device_only, source)
+        content = bytes(buf)
+        await run_in_threadpool(audio_duration.validate, content)
+        await run_in_threadpool(persist, rec_id, content, mime, captured, device_only, source)
         return {"synced": True}
 
     @router.get("/api/recordings/{rec_id}/audio")
@@ -292,9 +302,13 @@ def routes(connect, pilot=False):
     def remove(rec_id: UUID, request: Request, source: Literal["device", "simulator_relay"] | None = None):
         guard(request)
         with connect() as db:
+            from agent_runner import QUOTA_LOCK
+            db.execute(QUOTA_LOCK)
+            if db.execute("""SELECT 1 FROM audio_jobs WHERE id=%s
+                AND status IN ('queued','transcribing','summarizing')
+                AND NOT EXISTS(SELECT 1 FROM agent_runs WHERE id=%s AND state='done')""",(rec_id,rec_id)).fetchone():
+                raise HTTPException(409,"这条录音还在处理中，完成后再删除")
             if pilot and source == "simulator_relay":
-                from agent_runner import QUOTA_LOCK
-                db.execute(QUOTA_LOCK)
                 lock_recording(db, rec_id)
                 if db.execute("SELECT 1 FROM deleted_app_relays WHERE id=%s", (rec_id,)).fetchone():
                     return Response(status_code=204)
@@ -305,8 +319,6 @@ def routes(connect, pilot=False):
                     raise HTTPException(409, "这条录音还在处理中，完成后再删除")
             if pilot and source == "device":
                 # 与 Agent 的额度锁顺序一致，避免正在处理的录音被删到一半。
-                from agent_runner import QUOTA_LOCK
-                db.execute(QUOTA_LOCK)
                 job = db.execute("""SELECT deleted_at, stage, updated_at > now()-interval '5 minutes' AS fresh
                     FROM board_voice_jobs WHERE id=%s FOR UPDATE""", (rec_id,)).fetchone()
                 if not job:

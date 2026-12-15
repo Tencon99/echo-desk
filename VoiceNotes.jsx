@@ -1,16 +1,17 @@
 import React, { useEffect, useState } from "react";
 import { AudioLines, LoaderCircle } from "lucide-react";
 import { CardOpen, PinButton } from "./Sheet";
+import { processingStages } from "./VoiceProcessing";
 
 const stages = {
   saving: "正在上传",
-  transcribing: "正在转写",
-  summarizing: "正在整理",
+  ...processingStages,
   saved: "已保存",
   error: "处理未完成",
+  failed: "处理未完成",
   quota_exhausted: "今日整理次数已用完",
 };
-const inProgress = new Set(["saving", "transcribing", "summarizing"]);
+const inProgress = new Set(["saving", ...Object.keys(processingStages)]);
 
 export function useBoardVoiceNotes(status, account, revision) {
   const [loaded, setLoaded] = useState([]);
@@ -34,7 +35,9 @@ export function useBoardVoiceNotes(status, account, revision) {
     void reload();
     // 软件端上传不走硬件事件，需要独立刷新当前账号的语音便签。
     const timer = account ? setInterval(reload, 4000) : null;
-    return () => { ac.abort(); clearInterval(timer); };
+    if (account) window.addEventListener("focus", reload);
+    if (account) document.addEventListener("visibilitychange", reload);
+    return () => { ac.abort(); clearInterval(timer); window.removeEventListener("focus", reload); document.removeEventListener("visibilitychange", reload); };
   }, [syncedCapture, status?.state, status?.revision, status?.recording_id, account?.id, revision]);
   if (!syncedCapture) return [];
   const merged = new Map(loaded.map(n => [n.id, n]));

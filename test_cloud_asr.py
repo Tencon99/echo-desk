@@ -57,7 +57,7 @@ def test_cloud_failure_preserves_retriable_result_and_local_mode_is_opt_out(monk
     assert "private" not in result.text
     assert client.post("/api/audio", content=audio_sample()).status_code == 403
     monkeypatch.delenv("ECHO_ASR")
-    assert client.post("/api/audio", content=b"sample", headers=headers).json() == {"transcript":"本机转写"}
+    assert client.post("/api/audio", content=audio_sample(), headers=headers).json() == {"transcript":"本机转写"}
 
 
 def test_cloud_asr_burst_is_scoped_not_daily(monkeypatch):

@@ -15,12 +15,11 @@ int main() {
   assert(indicator && Serial.events.back()=="ECHO/1 START");
   elapse(1000); assert(Serial.events.size()==2);
   input=HIGH; loop(); elapse(40);
-  assert(indicator && Serial.events.size()==2);
-  input=LOW; loop(); elapse(40);
   assert(!indicator && Serial.events.back()=="ECHO/1 STOP" && Serial.events.size()==3);
-  input=HIGH; loop(); elapse(40);
   input=LOW; loop(); elapse(40);
   assert(indicator && Serial.events.size()==4);
-  elapse(24999); assert(indicator);
+  elapse(119999); assert(indicator);
   elapse(1); assert(!indicator && Serial.events.back()=="ECHO/1 STOP");
+  input=HIGH; loop(); elapse(40);
+  assert(!indicator && Serial.events.size()==5);
 }

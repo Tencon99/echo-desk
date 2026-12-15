@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 pytestmark = pytest.mark.skipif(os.getenv("ECHO_PILOT") != "1", reason="试点回归")
 
 def test_relay_upload_is_account_scoped_and_deleted_audio_cannot_reappear(tmp_path, monkeypatch):
+    monkeypatch.setattr("audio_duration.validate", lambda _: None)  # 传输 / 权限测试使用非媒体占位样本。
     import app as project
     monkeypatch.setenv("ECHO_DATA", str(tmp_path/"relay"))
     admin_key = "synthetic-admin-relay-test-passphrase"

@@ -15,6 +15,7 @@ import 'device_status.dart';
 import 'device_api.dart';
 import 'quota_updates.dart';
 import 'quota_pilot.dart';
+import 'recording_deadline.dart';
 
 const green = Color(0xffffcf83),
     orange = Color(0xffffb771),
@@ -41,9 +42,10 @@ class Desk extends StatelessWidget {
       appBarTheme: const AppBarTheme(backgroundColor: paper),
       useMaterial3: true,
     ),
-    home: testRecorder != null || !const bool.fromEnvironment("ECHO_PILOT_MOBILE")
-      ? Home(testRecorder: testRecorder)
-      : PilotQuotaScreen(host: host),
+    home:
+        testRecorder != null || !const bool.fromEnvironment("ECHO_PILOT_MOBILE")
+        ? Home(testRecorder: testRecorder)
+        : PilotQuotaScreen(host: host),
   );
 }
 
@@ -211,6 +213,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   late Timer timer;
+  final recordingDeadline = RecordingDeadline();
   @override
   void initState() {
     super.initState();
@@ -240,6 +243,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     quotaUpdates.stop();
     queueTimer?.cancel();
     timer.cancel();
+    recordingDeadline.cancel();
     input.dispose();
     search.dispose();
     live?.close();
@@ -280,6 +284,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     foreground = state == AppLifecycleState.resumed;
     if (foreground) {
+      recordingDeadline.check();
       quotaUpdates.start();
       unawaited(drainQueue());
     } else {
@@ -389,11 +394,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (mounted) setState(() => clips = files);
   }
 
-  Future<void> record() async {
-    if (changing || processingClip != null) return;
+  Future<void> record({bool hitLimit = false}) async {
+    if (changing || (!recording && processingClip != null)) return;
     changing = true;
     try {
       if (recording) {
+        recordingDeadline.cancel();
         final automatic = autoOrganize;
         setState(() => savingRecording = true);
         final stopped = await recorder.stop();
@@ -408,13 +414,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         await scan();
         if (savedPath != null && mounted && File(savedPath).existsSync()) {
           final file = File(savedPath);
+          if (hitLimit) message('这条录音已满 2 分钟，自动保存。');
           if (automatic) {
             // A successful reachability check is required before enabling a job.
             // An offline save is local-only until the user opts in for this clip.
             final available = await api('agent/quota')
                 .timeout(const Duration(seconds: 3))
-                .then<int?>((quota) => quota['remaining'] as int?,
-                    onError: (_) => null);
+                .then<int?>(
+                  (quota) => quota['remaining'] as int?,
+                  onError: (_) => null,
+                );
             if (!mounted) return;
             if (available == 0) {
               setState(() => left = 0);
@@ -469,6 +478,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         if (mounted) setState(() {});
       });
       live!.listen(stream);
+      recordingDeadline.start(() {
+        if (mounted && recording) unawaited(record(hitLimit: true));
+      });
       if (mounted) {
         setState(() {
           recording = true;
@@ -1264,7 +1276,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             Center(
               child: Tooltip(
                 message: '生成摘要和待办计 1 次，手动保存不扣',
-                child: Text('AI 整理 · 剩 $left 次', semanticsLabel: '今天还能使用 AI 整理 $left 次'),
+                child: Text(
+                  'AI 整理 · 剩 $left 次',
+                  semanticsLabel: '今天还能使用 AI 整理 $left 次',
+                ),
               ),
             ),
           const SizedBox(width: 18),
@@ -1530,6 +1545,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         : '轻点麦克风开始录音',
                   ),
                 ),
+                const Center(child: Text('单条录音最长 2 分钟')),
                 const SizedBox(height: 16),
                 Center(
                   child: Text(
@@ -1562,6 +1578,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       } else {
                         await recorder.pause();
                       }
+                      if (!mounted || !recording) return;
                       setState(() {
                         paused = !paused;
                         live?.paused = paused;
@@ -1572,7 +1589,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 SwitchListTile.adaptive(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('保存后自动整理'),
-                  subtitle: Text(left == 0 ? '今日 AI 额度已用完，仍可录音与回放' : '只发送转写文字，成功用 1 次额度'),
+                  subtitle: Text(
+                    left == 0 ? '今日 AI 额度已用完，仍可录音与回放' : '只发送转写文字，成功用 1 次额度',
+                  ),
                   value: autoOrganize,
                   onChanged: savingRecording ? null : setAutoOrganize,
                 ),

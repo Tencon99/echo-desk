@@ -386,7 +386,15 @@ def make_agent_router(connect, *, pilot=False):
 
     @router.post("/api/agent/execute")
     def run(payload: AgentInput, request: Request):
-        device_only = getattr(request.state, "echo_device", False)
+        return make_agent_executor(connect)(payload,
+            device_only=getattr(request.state, "echo_device", False))
+
+    return router
+
+
+def make_agent_executor(connect):
+    """同一套额度、幂等和提交逻辑供 HTTP 与独立录音 Worker 使用。"""
+    def run(payload: AgentInput, *, device_only=False, recording_only=False, fence=None, origin="user"):
         if device_only and payload.mode != "agent":
             raise HTTPException(403,"设备只能整理自己的录音")
         text=payload.text.strip()
@@ -404,6 +412,13 @@ def make_agent_router(connect, *, pilot=False):
         token=uuid4()
         with connect() as db:
             db.execute(QUOTA_LOCK)
+            if fence:
+                fence(db)
+            if not fence and db.execute("""SELECT 1 FROM audio_jobs WHERE id=%s
+                    AND status IN ('queued','transcribing','summarizing')
+                    AND NOT EXISTS(SELECT 1 FROM agent_runs WHERE id=%s AND state='done')""",
+                    (payload.id,payload.id)).fetchone():
+                raise HTTPException(409,"这条录音已排队处理，请查看任务状态")
             if db.execute("SELECT 1 FROM board_voice_jobs WHERE id=%s AND deleted_at IS NOT NULL",(payload.id,)).fetchone():
                 raise HTTPException(410,"这条设备录音已删除")
             if device_only:
@@ -439,13 +454,15 @@ def make_agent_router(connect, *, pilot=False):
             if reading:
                 output,refs=knowledge.answer(connect,text,payload.pair,request_model,progress,semantic=payload.semantic)
             else:
-                output=execute_model(connect,text,progress,device_only=True) if device_only else execute_model(connect,text,progress)
+                output=execute_model(connect,text,progress,device_only=True) if device_only or recording_only else execute_model(connect,text,progress)
             summary,actions,trace,events,metrics=output
             metrics_start=metrics["duration_ms"]
             commit_begin=perf_counter()
             progress([*events,{"category":"system","step":len(events)+1,"status":"running","offset_ms":metrics_start}])
             with connect() as db:
                 db.execute(QUOTA_LOCK)
+                if fence:
+                    fence(db)
                 locked=db.execute("SELECT *, lease>now() AS leased FROM agent_runs WHERE id=%s FOR UPDATE",(payload.id,)).fetchone()
                 if locked["token"] != token or locked["state"]!="running" or not locked["leased"]:
                     raise HTTPException(409,"处理超时，请用原请求重试")
@@ -473,7 +490,7 @@ def make_agent_router(connect, *, pilot=False):
                                "duration_ms":save_ms,"output":{"saved_items":len(ids)}})
                 metrics["duration_ms"]=metrics_start+save_ms
                 result={"id":str(payload.id),"summary":summary,"todos":todos,"trace":trace,"events":events,"metrics":metrics,"ids":ids,
-                        "request":{"origin":"user","preview":redact(text[:500]),"length":len(text)}}
+                        "request":{"origin":origin,"preview":redact(text[:500]),"length":len(text)}}
                 if reading:
                     result.update(mode=payload.mode,refs=refs)
                 db.execute("UPDATE agent_runs SET state='done', progress=NULL, result=%s,observed_at=now() WHERE id=%s",(Jsonb(result),payload.id))
@@ -490,4 +507,4 @@ def make_agent_router(connect, *, pilot=False):
                 raise
             raise HTTPException(502,"智能整理未完成，已保留原始文字，可重试") from None
 
-    return router
+    return run

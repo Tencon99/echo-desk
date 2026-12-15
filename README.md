@@ -4,7 +4,7 @@
 
 [早期单人模式视频](docs/demo.mp4) · [需求与验收](docs/PRD.md) · [开发记录和回滚](docs/工程记录.md)
 
-[手机端运行与验证](mobile/README.md) · [试用验收清单](docs/PILOT_ACCEPTANCE.md) · [录音保存说明](docs/本机录音.md)
+[手机端运行与验证](mobile/README.md) · [试用验收清单](docs/PILOT_ACCEPTANCE.md) · [录音保存说明](docs/本机录音.md) · [试点录音队列与恢复](docs/PILOT_PROCESSING.md)
 
 ## 选择演示入口
 
@@ -30,10 +30,12 @@
 
 - 点击「开始录音」，允许麦克风。音频每两秒保存到此浏览器的 IndexedDB。刷新后可回放已写入的分片，最后不足两秒的片段可能丢失。清除站点数据会删除录音，重要内容请导出备份。
 - 选择「笔记」「待办」或「提醒」，填写内容后保存。提醒可选择日期和时间，在页面打开时提示。网页支持 ⌘ Enter 保存、⌘ K 搜索。手动保存、查询和勾选不占智能整理额度。
-- 点击「整理摘要与待办」前先填写本机 .env.local，保存即生效。文字使用百炼 DASHSCOPE_API_KEY。点击「导入音频」选择文件，或从「我的录音」点击「转成文字」，Mac 会在内存中处理并填回文字，单次最多 100 MB。文字整理需再次确认。云端单独计费。确认后由千问 Agent 自行调用白名单工具，产品界面回显摘要与已保存的待办；每天最多 10 次智能整理。
+- 点击「整理摘要与待办」前先填写本机 .env.local，保存即生效。文字使用百炼 DASHSCOPE_API_KEY。点击「导入音频」选择文件，或从「我的录音」点击「转成文字」，Mac 会在内存中处理并填回文字。新录音单条最多 2 分钟，到时自动结束并保存。文字整理需再次确认。云端单独计费。确认后由千问 Agent 自行调用白名单工具，产品界面回显摘要与已保存的待办；每天最多 10 次智能整理。
 - 新机器首次缓存模型可执行 `.venv/bin/python -c "from faster_whisper import WhisperModel; WhisperModel('small',device='cpu',compute_type='int8')"`。勿将应用暴露到公网，本地单用户模式无登录和磁盘加密。
 
-## 架构
+## 单人模式架构
+
+邀请试点的异步处理链路见[录音队列与恢复](docs/PILOT_PROCESSING.md)。
 
 ```mermaid
 flowchart LR

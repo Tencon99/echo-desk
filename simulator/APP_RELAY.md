@@ -15,4 +15,4 @@
    同一轮测试在 iOS 模拟器 Pairing UI 输入 `http://127.0.0.1:18792` 以及上面生成的值。不把值提交仓库；重启桥接可继续沿用测试值。默认数据是 `~/.echo-board-relay`，也可指定一个绝对路径（仅允许本用户私有目录）。中继只绑定 127.0.0.1，不可用这个地址连接物理 iPhone。它不直传云端；云端同步取决于 App 的账号、网络和处理授权。结束测试按 Ctrl+C。
 3. API：请求统一加 `Authorization: Bearer <测试配对 token>`。GET `/device/v1/recordings` 返回 `[{id,captured,bytes}]`，GET `/device/v1/recordings/{id}` 返回 WAV，App 缓存成功后 POST `/device/v1/recordings/{id}/ack`。ACK 幂等，之后中继不再提供 WAV；桥内保留摘要以防遗漏的板端确认导致重复传输。
 
-模拟器内 Flash 的写入跨断链及固件逻辑重建有隔离测试；VS Code 关闭并重新打开仿真是否会保存整个虚拟 Flash 镜像仍须实测。这不是 BLE 配对，也不是物理硬件持久性或锁屏记录的验收。
+模拟器内 Flash 的写入跨断链及固件逻辑重建有隔离测试；VS Code 关闭并重新打开仿真是否会保存整个虚拟 Flash 镜像仍须实测。新录音最多两分钟；仿真闪存余量不足时会拒绝新录制或在空间用完前保存，不会覆盖已有待传的 WAV。这不是 BLE 配对，也不是物理硬件持久性或锁屏记录的验收。

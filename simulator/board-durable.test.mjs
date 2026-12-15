@@ -65,3 +65,31 @@ test('paired loopback relay persists across restart, retries transfer and delete
     assert.deepEqual(await (await req()).json(),[]);
   }finally{await relay.close();await rm(dir,{recursive:true});}
 });
+
+test('worker accepts one stable board ID; ambiguous and domain-specific failures never fall back', async () => {
+  const id='bca01c08-7211-4dd6-81e0-033ad27cd179', calls=[], acknowledged=[];
+  const wav=Buffer.alloc(48);
+  wav.write('RIFF');wav.write('WAVE',8);
+  let outcome=503;
+  const server=createServer(async(req,res)=>{
+    const chunks=[];for await(const part of req)chunks.push(part);
+    calls.push({url:req.url,method:req.method,body:Buffer.concat(chunks)});
+    if(req.url.endsWith('/processing')){
+      res.writeHead(outcome,{'Content-Type':'application/json'});
+      return res.end(JSON.stringify(outcome===404?{detail:'Recording deleted'}:{}));
+    }
+    res.end('{}');
+  });
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  try{
+    const receive=boardAudio({origin:'http://127.0.0.1:'+server.address().port,report:async()=>{},ack:id=>acknowledged.push(id)});
+    for(const code of [503,404,202]){
+      outcome=code;
+      for(const line of ['ECHO/1 AUDIO BEGIN '+id,'ECHO/1 PCM '+wav.toString('base64'),'ECHO/1 AUDIO END '+id])await receive(line);
+      assert.deepEqual(acknowledged,code===202?[id]:[]);
+    }
+    assert.equal(calls.length,6);
+    assert(calls.every(x=>x.url.startsWith('/api/recordings/'+id)));
+    assert(calls.filter(x=>x.url.endsWith('/processing')).every(x=>x.method==='POST'&&x.body.toString()==='{}'));
+  }finally{server.close();}
+});

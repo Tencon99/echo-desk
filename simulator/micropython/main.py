@@ -6,6 +6,10 @@ from select import poll, POLLIN
 from struct import pack, unpack
 from time import ticks_ms, ticks_diff, ticks_add, sleep_ms
 
+MAX_RECORD_MS = 120000
+PCM_BYTES_PER_MS = 16
+FLASH_RESERVE = 32768
+
 button = Pin(27, Pin.IN, Pin.PULL_UP)
 led = Pin(26, Pin.OUT, value=0)
 started = heartbeat = ticks_ms()
@@ -35,17 +39,26 @@ class SimulatedMic:
                     self.left = size
                     break
                 self.source.seek(size + (size & 1), 1)
-            self.take = open("/take.pcm", "wb")
+            stat = os.statvfs("/outbox")
+            self.capacity = min(MAX_RECORD_MS * PCM_BYTES_PER_MS,
+                                max(0, stat[0] * stat[4] - FLASH_RESERVE)) & ~1
+            if self.capacity < 3200:
+                raise OSError("flash full")
+            self.take = open("/outbox/partial", "wb")
+            self.take.write(b"\0" * 44)
         except (OSError, ValueError):
             if self.source:
                 self.source.close()
+            if self.take:
+                self.take.close()
             self.source = self.take = None
+        return self.take is not None
 
     # 输入本次按住的毫秒数；每毫秒应有 16 字节 PCM，源样本耗尽后补静音。
     def sample_until(self, elapsed_ms):
         if not self.take:
             return
-        target = min(elapsed_ms * 16, 26 * 16000)
+        target = min(elapsed_ms * PCM_BYTES_PER_MS, self.capacity)
         while self.count + 2 <= target:
             length = min((target - self.count) & ~1, 384)
             if self.left:
@@ -60,22 +73,17 @@ class SimulatedMic:
     def save(self):
         if not self.take:
             return
-        self.take.close()
-        self.source.close()
+        take, source = self.take, self.source
         self.take = self.source = None
+        source.close()
         rid = hexlify(os.urandom(16)).decode()
         rid = rid[:8]+"-"+rid[8:12]+"-4"+rid[13:16]+"-8"+rid[17:20]+"-"+rid[20:]
         header = pack("<4sI4s4sIHHIIHH4sI", b"RIFF", self.count+36, b"WAVE", b"fmt ", 16, 1, 1,
                       8000, 16000, 2, 16, b"data", self.count)
-        with open("/take.pcm", "rb") as clip, open("/outbox/partial", "wb") as wav:
-            wav.write(header)
-            while True:
-                chunk = clip.read(384)
-                if not chunk:
-                    break
-                wav.write(chunk)
+        with take:
+            take.seek(0)
+            take.write(header)
         os.rename("/outbox/partial", "/outbox/" + rid + ".wav")
-        os.remove("/take.pcm")
         return rid
 
     def pending(self):
@@ -102,6 +110,16 @@ try:
     os.mkdir("/outbox")
 except OSError:
     pass
+try:
+    os.stat("/mic.wav")
+    board_audio = True
+except OSError:
+    board_audio = False
+# 上次中途断电的半文件没有进入持久队列，可安全清理以释放空间。
+try:
+    os.remove("/outbox/partial")
+except OSError:
+    pass
 commands = poll()
 commands.register(sys.stdin, POLLIN)
 incoming = ""
@@ -118,7 +136,12 @@ while True:
         heartbeat = now
     event = None
     if recording:
-        mic.sample_until(ticks_diff(now, started))
+        try:
+            mic.sample_until(ticks_diff(now, started))
+        except OSError:
+            recording = False
+            event = "STOP"
+            print("ECHO/1 STORAGE ERROR")
     raw = button.value()
     if raw != button_raw:
         button_raw = raw
@@ -127,15 +150,19 @@ while True:
     if raw != button_stable and ticks_diff(now, button_changed) >= 25:
         button_stable = raw
         # Push-to-talk: press and hold to record; release to submit once.
-        if raw == 0 and not recording and len(mic.pending()) < 4:
-            recording = True
-            started = now
-            mic.start()
-            event = "START"
+        if raw == 0 and not recording:
+            # 真麦模式只发按键；板载录音需至少有可保存的空间。
+            if not board_audio or len(mic.pending()) < 4 and mic.start():
+                recording = True
+                started = now
+                event = "START"
+            else:
+                print("ECHO/1 STORAGE ERROR")
         elif raw == 1 and recording:
             recording = False
             event = "STOP"
-    if recording and ticks_diff(now, started) >= 25000:
+    if recording and (ticks_diff(now, started) >= MAX_RECORD_MS or
+                      mic.take and mic.count >= mic.capacity):
         recording = False
         event = "STOP"
     if event:

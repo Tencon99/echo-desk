@@ -9,6 +9,7 @@ AUDIO = {**HEAD, "Content-Type": "audio/webm"}
 
 
 def test_recording_sync_retry_and_fresh_browser(tmp_path, monkeypatch):
+    monkeypatch.setattr("audio_duration.validate", lambda _: None)  # 传输 / 权限测试使用非媒体占位样本。
     monkeypatch.setenv("ECHO_DATA", str(tmp_path))
     path = f"/api/recordings/{uuid4()}"
     upload = path + "?captured=2026-12-14T14%3A58%3A00Z"
@@ -33,6 +34,7 @@ def test_recording_sync_retry_and_fresh_browser(tmp_path, monkeypatch):
 
 
 def test_bridge_token_and_stale_status(monkeypatch):
+    monkeypatch.setattr("audio_duration.validate", lambda _: None)  # 传输 / 权限测试使用非媒体占位样本。
     import recordings
     from fastapi import FastAPI
     monkeypatch.setenv("ECHO_BRIDGE_TOKEN", "only-local-test")
@@ -82,6 +84,7 @@ def test_voice_note_links_original_transcript_and_summary_once(monkeypatch, tmp_
 
 
 def test_release_creates_single_voice_note_before_audio(monkeypatch, tmp_path):
+    monkeypatch.setattr("audio_duration.validate", lambda _: None)  # 传输 / 权限测试使用非媒体占位样本。
     from app import connect, lifespan
     import recordings
     from contextlib import asynccontextmanager

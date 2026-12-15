@@ -16,7 +16,8 @@ if(process.env.ECHO_TEST_CLOUD!=='1') throw Error('验收会用合成语音调�
 const root=fileURLToPath(new URL('../',import.meta.url)), work=await mkdtemp(join(tmpdir(),'echo-cloud-relay-'));
 const adminKey='fixture-'+randomUUID(), pairKey=randomUUID().replaceAll('-',''), id=randomUUID();
 const captured=new Date().toISOString(), name='演示账户';
-let service, done, relay;
+const queued=process.env.ECHO_TEST_QUEUED==='1';
+let service, done, relay, worker, workerDone;
 try{
   const original=join(work,'sample.aiff'), wavPath=join(work,'sample.wav');
   execFileSync('/usr/bin/say',['-v','Tingting','-o',original,'周五下午确认足贴库存。请帮我创建待办：联系供应商。']);
@@ -27,11 +28,11 @@ try{
   const port=socket.address().port;
   await new Promise(resolve=>socket.close(resolve));
   const origin='http://127.0.0.1:'+port;
-  service=spawn(join(root,'.venv/bin/python'),['-m','uvicorn','app:app','--host','127.0.0.1','--port',String(port),'--no-access-log'],{
-    cwd:root, env:{...process.env,ECHO_ASR:'cloud',ECHO_DATA:join(work,'database'),
-                  ECHO_PILOT:'1',ECHO_PILOT_LOCAL_HTTP:'1',ECHO_ADMIN_TOKEN:adminKey},
-    stdio:'ignore',
-  });
+  const env={...process.env,ECHO_ASR:'cloud',ECHO_DATA:join(work,'database'),
+             ECHO_PILOT:'1',ECHO_PILOT_LOCAL_HTTP:'1',ECHO_ADMIN_TOKEN:adminKey};
+  const python=join(root,'.venv/bin/python');
+  service=spawn(python,['-m','uvicorn','app:app','--host','127.0.0.1','--port',String(port),'--no-access-log'],
+    {cwd:root,env,stdio:'ignore'});
   done=once(service,'exit');
   for(let i=0;i<80;i++){
     if ((await fetch(origin+'/api/pilot/me',{signal:AbortSignal.timeout(500)}).catch(()=>null))?.status===401) break;
@@ -69,22 +70,51 @@ try{
   assert.equal((await fetch(local+'/'+id+'/ack',{method:'POST',headers:relayHeaders})).status,204);
   const path='/api/recordings/'+id;
   await api(path+'?source=simulator_relay&captured='+encodeURIComponent(captured),'PUT',await readFile(cached),'audio/wav');
-  const text=(await (await api('/api/audio','POST',await readFile(cached),'audio/wav')).json()).transcript;
-  assert(text.includes('供应商'),'cloud ASR expected one known concept');
-  await api(path+'/transcript','PUT',{text});
-  const payload={id,text};
-  const result=await (await api('/api/agent/execute','POST',payload)).json();
-  const replay=await (await api('/api/agent/execute','POST',payload)).json();
-  assert.equal(result.remaining,9);assert.equal(replay.remaining,9);
+  if(queued){
+    // 入队时不启动 Worker：用实际 API 验证任务持久化及录音可播放。
+    const jobPath=path+'/processing';
+    const sent=await api(jobPath,'POST',{});
+    assert.equal(sent.status,202);
+    for(const job of [await sent.json(),await (await api(jobPath,'POST',{})).json()]){
+      assert.equal(job.status,'queued');
+      assert.equal(job.remaining,10);
+    }
+    assert.equal((await (await api(jobPath)).json()).status,'queued');
+    assert(Buffer.from(await (await api(path+'/audio')).arrayBuffer()).equals(expected));
+    worker=spawn(python,['-m','audio_worker'],{cwd:root,env,stdio:'ignore'});
+    workerDone=once(worker,'exit');
+    let job;
+    for(let i=0;i<180;i++){
+      job=await (await api(jobPath)).json();
+      if(job.status==='done'||job.status==='failed') break;
+      assert(worker.exitCode===null,'worker exited before completing job');
+      await wait(750);
+    }
+    assert.equal(job.status,'done',JSON.stringify(job));
+    assert.equal(job.remaining,9);
+    const replay=await (await api(jobPath,'POST',{})).json();
+    assert.equal(replay.status,'done');
+    assert.equal(replay.remaining,9);
+  }else{
+    const text=(await (await api('/api/audio','POST',await readFile(cached),'audio/wav')).json()).transcript;
+    assert(text.includes('供应商'),'cloud ASR expected one known concept');
+    await api(path+'/transcript','PUT',{text});
+    const payload={id,text};
+    const result=await (await api('/api/agent/execute','POST',payload)).json();
+    const replay=await (await api('/api/agent/execute','POST',payload)).json();
+    assert.equal(result.remaining,9);assert.equal(replay.remaining,9);
+  }
   const rows=await (await api('/api/voice-notes')).json();
   assert.equal(rows.length,1);
   const row=rows[0];
   assert.equal(row.id,id);assert.equal(row.source,'simulator_relay');assert.equal(row.stage,'saved');
+  assert(row.transcript?.includes('供应商'),'cloud ASR expected one known concept');
   assert(row.summary?.length && row.todos?.length);
   assert(Buffer.from(await (await api(path+'/audio')).arrayBuffer()).equals(expected));
-  console.log('PASS: 合成 UART → 中继重启 → 本机缓存与确认 → 真实云转写 → Agent 摘要/待办 → 跨端原音与结果 → 只扣一次');
+  console.log('PASS: 合成 UART → 中继重启 → 本机缓存与确认 → '+(queued?'持久队列与独立 Worker → ':'')+'真实云转写 → Agent 摘要/待办 → 跨端原音与结果 → 只扣一次');
 }finally{
   await relay?.close();
+  if(worker){worker.kill('SIGTERM');await Promise.race([workerDone,wait(6000)]);if(worker.exitCode===null&&worker.signalCode===null){worker.kill('SIGKILL');await workerDone;}}
   if(service){service.kill('SIGTERM');await Promise.race([done,wait(6000)]);if(service.exitCode===null&&service.signalCode===null){service.kill('SIGKILL');await done;}}
   await rm(work,{recursive:true,force:true});
 }

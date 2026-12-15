@@ -42,6 +42,7 @@ async def first_device_event(app, client):
 
 
 def test_device_binding_and_cross_account_routing(tmp_path,monkeypatch):
+    monkeypatch.setattr("audio_duration.validate", lambda _: None)  # 传输 / 权限测试使用非媒体占位样本。
     import app as project
     from pilot_auth import digest
     monkeypatch.setenv("ECHO_DATA",str(tmp_path/"isolated-devices"))

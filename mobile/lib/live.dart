@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'dart:convert';
 import 'dart:math';
 import 'package:http/http.dart' as http;
+import 'recording_deadline.dart';
 
 // Mono, 16 kHz, signed 16-bit PCM. File writing never waits on transcription.
 class LiveCapture {
@@ -53,6 +54,10 @@ class LiveCapture {
 
   void add(Uint8List bytes) {
     if (!active || paused) return;
+    final remaining = voiceNoteLimit.inSeconds * 32000 - size;
+    if (remaining <= 0) return;
+    if (bytes.length > remaining)
+      bytes = Uint8List.sublistView(bytes, 0, remaining);
     file.writeFromSync(bytes);
     size += bytes.length;
     if (pending.length < 320000) pending.add(bytes);
