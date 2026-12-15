@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "scripts": {
-    "build": "esbuild ui.jsx --bundle --minify --outdir=dist && cp index.html dist/"
+    "build": "esbuild ui.jsx --bundle --minify --outdir=dist && cp index.html dist/ && esbuild agent-admin.jsx --bundle --minify --outdir=admin-dist && cp agent-admin.html admin-dist/index.html"
   },
   "dependencies": {
     "esbuild": "^0.28.2",

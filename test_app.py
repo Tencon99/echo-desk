@@ -25,8 +25,8 @@ def test_flow(tmp_path, monkeypatch):
         assert len(send("搜索 方案").json()["ids"]) == 1
         with ThreadPoolExecutor(8) as pool:
             codes = list(pool.map(lambda i: send(f"记录 第{i}次").status_code, range(24)))
-        assert codes.count(200) == 8 and codes.count(429) == 16
-        assert c.get("/api/state").json()["left"] == 0
+        assert codes.count(200) == 24
+        assert c.get("/api/state").json()["left"] == 10
         assert send("搜索 对账").is_success
 
 
@@ -36,32 +36,9 @@ def test_planner():
     assert plan("明天下午3点半提醒我开会")[2].hour == 15
 
 
-def test_cloud(tmp_path, monkeypatch):
-    import cloud
-    from aliyunsdkcore.client import AcsClient
-    import json
-    monkeypatch.chdir(tmp_path)
+def test_old_organize_cannot_bypass_quota():
     c = TestClient(app)
-    assert c.post("/api/organize", json={"text":"会议"}).status_code == 400
-    (tmp_path/".env.local").write_text("TINGWU_APP_KEY=a\nALIBABA_CLOUD_ACCESS_KEY_ID=b\nALIBABA_CLOUD_ACCESS_KEY_SECRET=c\nDASHSCOPE_API_KEY=test")
-    def submit(self, req):
-        if req.get_method() == "PUT":
-            params = json.loads(req.get_content())["Parameters"]
-            assert params["MeetingAssistance"]["Types"] == ["Actions"]
-            return b'{"Data":{"TaskId":"abc"}}'
-        links = {k:"https://oss.aliyuncs.com/"+k for k in ["Summarization","MeetingAssistance"]}
-        return json.dumps({"Data":{"TaskStatus":"COMPLETED","Result":links}})
-    monkeypatch.setattr(AcsClient, "do_action_with_exception", submit)
-    class Reply:
-        def raise_for_status(self): pass
-        def json(self):
-            return {"MeetingAssistance":{"Actions":[{"Text":"发方案"}]},
-                    "Summarization":{"ParagraphSummary":"评审"},
-                    "choices":[{"message":{"content":'{"summary":"评审","todos":["发方案"]}'}}]}
-    monkeypatch.setattr(cloud.httpx, "get", lambda *a,**k: Reply())
-    monkeypatch.setattr(cloud.httpx, "post", lambda *a,**k: Reply())
-    assert c.post("/api/organize", json={"text":"https://example.org/a.mp3"}).json()=={"task":"abc"}
-    assert c.get("/api/organize/abc").json()==c.post("/api/organize",json={"text":"评审"}).json()=={"summary":"评审","todos":["发方案"]}
+    assert c.post("/api/organize", json={"text":"会议"}).status_code == 410
 
 
 def test_local_audio(monkeypatch):
@@ -108,4 +85,4 @@ def test_explicit_capture(tmp_path, monkeypatch):
         reminder["when"]=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat()
         for _ in range(2):
             assert c.post("/api/run",json=reminder).is_success
-        assert c.get("/api/state").json()["left"] == 8
+        assert c.get("/api/state").json()["left"] == 10

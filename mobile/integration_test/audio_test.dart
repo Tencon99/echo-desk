@@ -62,17 +62,14 @@ void main() {
         .controller!
         .text;
     expect(text, contains('开会'));
+    await tester.enterText(
+      find.byType(TextField).first,
+      '$text\n请创建一条待办：检查录音样机。',
+    );
     await tester.tap(find.text('整理摘要与待办'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('确认'));
-    await until(find.text('点选摘要或待办，编辑后保存'));
-    await tester.pump(const Duration(seconds: 1));
-    expect(find.byIcon(Icons.add_task), findsWidgets);
-    await tester.tap(find.byIcon(Icons.add_task).first);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('添加待办'));
-    await tester.pumpAndSettle();
-    await until(find.text('待办已保存'));
-    expect(find.text('查看上次摘要与待办'), findsOneWidget);
+    await until(find.text('已同步整理结果'));
+    expect(find.text('创建待办'), findsWidgets);
   });
 }

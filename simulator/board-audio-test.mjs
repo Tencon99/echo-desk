@@ -1,0 +1,12 @@
+import { createInterface } from 'node:readline';
+import { boardAudio } from './board-audio.mjs';
+const origin=process.argv[2];
+const capture=boardAudio({origin,report:async state=>console.log(state),summarize:true});
+for await(const line of createInterface({input:process.stdin}))await capture(line);
+const headers={'X-Echo-Upload':'1'};
+const rows=await fetch(origin+'/api/recordings',{headers}).then(r=>r.json());
+if(rows.length!==1||!rows[0].summary||!rows[0].transcript)throw Error('缺少一条完整录音');
+const media=await fetch(origin+'/api/recordings/'+rows[0].id+'/audio',{headers}).then(r=>r.arrayBuffer());
+const quota=await fetch(origin+'/api/agent/quota').then(r=>r.json());
+if(media.byteLength<44||quota.remaining!==9)throw Error('音频回读失败或额度不符');
+console.log('PASS：板端固件协议 → 音频回读 → 实际转写、千问总结 → 10→9');

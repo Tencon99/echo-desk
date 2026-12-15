@@ -1,4 +1,11 @@
+import { PilotAccess, usePilotDevice, usePilotQuota } from "./PilotAccess";
+import PilotVoice from "./PilotVoice";
+import PilotDeviceSetup, { linkLabel } from "./PilotDeviceSetup";
+import { requestId } from "./request-id.js";
+import Knowledge from "./Knowledge";
 import Meeting from "./Meeting";
+import {useBoardVoiceNotes, VoiceCard} from "./VoiceNotes";
+import { CardOpen, Sheet, PinButton } from "./Sheet";
 import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -42,12 +49,12 @@ async function api(url, method, body) {
   });
   const data = await res.json();
   if (!res.ok)
-    throw Error(
+    throw Object.assign(Error(
       typeof data.detail === "string" ? data.detail : "请检查输入内容",
-    );
+    ), {status:res.status});
   return data;
 }
-function App() {
+function App({account, logout, onSessionLost}) {
   const [kind, choose] = useState("note"),
     [when, schedule] = useState("");
   const [data, set] = useState({ entries: [], left: "—" }),
@@ -61,8 +68,31 @@ function App() {
   const lookup = useRef(),
     field = useRef(),
     retry = useRef();
+  const [relatedEnabled, enableRelated] = useState(() => {
+    try {
+      return localStorage.getItem(account ? "echo-pilot-related-" + account.id : "echo-related-enabled") !== "off";
+    } catch {
+      return true;
+    }
+  });
+  function changeRelated(enabled) {
+    enableRelated(enabled);
+    try {
+      localStorage.setItem(account ? "echo-pilot-related-" + account.id : "echo-related-enabled", enabled ? "on" : "off");
+    } catch {
+      /* keep the current page setting when storage is unavailable */
+    }
+  }
+  const stateGeneration = useRef(0);
+  function setRemaining(left) {
+    stateGeneration.current++;
+    set((current) => ({ ...current, left }));
+  }
+  usePilotQuota(account, setRemaining);
   async function refresh() {
-    set(await api("state"));
+    const generation = ++stateGeneration.current;
+    const state = await api("state").catch(e => { if (account && e.status === 401) void onSessionLost(); throw e; });
+    if (generation === stateGeneration.current) set(state);
   }
   useEffect(() => {
     refresh().catch(() => warn("暂时无法加载笔记，请刷新重试"));
@@ -90,14 +120,73 @@ function App() {
   const due = data.entries.filter(
     (i) => !i.done && i.due && Date.parse(i.due) <= now,
   );
+  const [selected, open] = useState(null);
+  const [deviceStatus, setDeviceStatus] = useState(null);
+  const [deviceOpen, setDeviceOpen] = useState(false);
+  const [deviceRecheck, setDeviceRecheck] = useState(0);
+  usePilotDevice(account, setDeviceStatus, deviceRecheck);
+  const [voiceRevision, setVoiceRevision] = useState(0);
+  const voiceNotes = useBoardVoiceNotes(deviceStatus, account, voiceRevision);
+  function voiceChanged() {
+    setVoiceRevision(n => n+1);
+    refresh().catch(() => {});
+  }
+  const [deletedDeviceAudio, setDeletedDeviceAudio] = useState([]);
+  async function deleteDeviceRecording(id) {
+    const response = await fetch("/api/recordings/" + encodeURIComponent(id) + "?source=device", {
+      method:"DELETE",headers:{"X-Echo-Upload":"1","X-Echo-Account":account.id}
+    });
+    if (response.status === 401) void onSessionLost();
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw Error(typeof data.detail === "string" ? data.detail : "暂时无法删除录音，请重试");
+    }
+    setDeletedDeviceAudio(list => [...list,id]);
+    voiceChanged();
+  }
+  const [topic, group] = useState("");
+  const currentVoice = voiceNotes.find(i => i.id === selected);
+  const current = data.entries.find(i => i.id === selected || (currentVoice && (i.id === currentVoice.note_id || i.voice?.id === currentVoice.id)));
+  async function change(note, patch) {
+    try {
+      await api("notes/" + note.id, "PUT", patch);
+      if ("topic" in patch) group("");
+      await refresh();
+    } catch (e) {
+      window.alert(e.message);
+    }
+  }
+  async function merge(a, b) {
+    const res = await api("notes/" + a.id + "/merge/" + b.id, "POST", {});
+    await refresh();
+    filter("all");
+    open(res.id);
+  }
   const rows = data.entries.filter(
     (i) =>
       (tab === "all" ||
         i.tool === tab ||
         (tab === "get_todos" && i.tool === "create_todo" && !i.done)) &&
-      i.original.toLowerCase().includes(q.toLowerCase()),
+      (!topic || i.topic === topic) &&
+      [i.body, i.original, i.topic]
+        .join(" ")
+        .toLowerCase()
+        .includes(q.toLowerCase()),
   );
+  const voiceEntries = new Map(data.entries.filter(i=>i.voice).map(i=>[i.voice.id,i]));
+  const entriesById = new Map(data.entries.map(i=>[i.id,i]));
+  for (const item of voiceNotes) if (item.note_id && entriesById.has(item.note_id)) voiceEntries.set(item.id, entriesById.get(item.note_id));
+  const voiceEntryIds = new Set([...voiceEntries].filter(([id])=>voiceNotes.some(item=>item.id===id)).map(([,i])=>i.id));
+  const otherRows = rows.filter(i=>!voiceEntryIds.has(i.id) && !deletedDeviceAudio.includes(i.voice?.id));
+  const visibleVoice = (tab==="all" || tab==="note") ? voiceNotes.filter(i=>{
+    if (deletedDeviceAudio.includes(i.id)) return false;
+    const entry = voiceEntries.get(i.id);
+    return (!topic || entry?.topic===topic) &&
+      (!q || [i.summary,i.transcript,entry?.topic,...(i.todos || [])].join(" ").toLowerCase().includes(q.toLowerCase()));
+  }) : [];
+  const shownCount = otherRows.length + visibleVoice.length;
   function filter(t) {
+    group("");
     select(t);
     search("");
     show(null);
@@ -125,7 +214,7 @@ function App() {
         retry.current.kind !== kind ||
         retry.current.when !== draft.when
       )
-        retry.current = { ...draft, id: crypto.randomUUID() };
+        retry.current = { ...draft, id: requestId() };
       const result = await api("run", "POST", retry.current);
       await refresh();
       retry.current = null;
@@ -152,11 +241,17 @@ function App() {
   }
   return (
     <main>
+      {account && <div className="pilot-user"><span>{account.display_name} · 试用账号</span><button onClick={logout}>退出登录</button></div>}
       <header>
         <AudioLines size={31} />
         <strong>回响笔记</strong>
         <small>ECHO DESK</small>
         <span />
+        <button type="button" aria-haspopup={account ? "dialog" : undefined} onClick={() => {
+          if (account) { setDeviceOpen(true); return; }
+          const device = document.getElementById("echo-device");
+          if (device) { device.open = true; device.scrollIntoView({ behavior: "smooth", block: "center" }); device.querySelector("summary")?.focus({ preventScroll: true }); }
+        }} className={account ? "pilot-device-trigger" : undefined}>设备{account && <small aria-live="polite" data-online={deviceStatus?.connection === "connected"}>{linkLabel(deviceStatus)}</small>}</button>
         <button
           onClick={() => {
             filter("get_todos");
@@ -251,7 +346,12 @@ function App() {
           <footer>
             <small>⌘ + Enter 保存</small>
             <span />
-            {data.left <= 2 && "今天还能保存 " + data.left + " 条"}
+            {data.left !== "—" && (
+              <span className="usage" aria-live="polite" title="生成摘要和待办成功计 1 次。录音、转写和手动保存不计；问便签等 AI 功能共用。">
+                <b>AI 整理 · 今天还能用 {data.left} 次</b>
+                <small>生成摘要和待办计 1 次，手动保存不扣</small>
+              </span>
+            )}
             <button
               className="send"
               disabled={busy || !text.trim()}
@@ -268,7 +368,25 @@ function App() {
             </button>
           </footer>
         </article>
-        <Meeting {...{ text, api, warn, edit, field, choose, show, busy }} />
+        {!account && <Meeting
+          entries={data.entries}
+          remaining={data.left}
+          openNote={open}
+          onDeviceStatus={setDeviceStatus}
+          {...{
+            text,
+            api,
+            warn,
+            edit,
+            field,
+            choose,
+            show,
+            busy,
+            refresh,
+            setRemaining,
+          }}
+        />}
+        {account && <PilotVoice account={account} remaining={data.left} onSessionLost={onSessionLost} onChanged={voiceChanged}/>}
         {error && <p role="alert">{error}</p>}
         {trace && (
           <p role="status" className="saved">
@@ -277,6 +395,14 @@ function App() {
           </p>
         )}
       </section>
+      {account && deviceOpen && <PilotDeviceSetup status={deviceStatus} recordings={voiceNotes.filter(i => i.from_device && i.audio_available && !deletedDeviceAudio.includes(i.id))}
+        date={date} close={() => setDeviceOpen(false)} onRefresh={() => { setDeviceStatus(null); setDeviceRecheck(n => n+1); }}
+        account={account} onDelete={deleteDeviceRecording}/>}
+      <details className="ask"><summary>✧　问问我的便签</summary><Knowledge key={account?.id ?? "local"} historyKey={account?.id ? "echo-pilot-ask-history:" + account.id : undefined}
+        {...{api,refresh,open}} remaining={data.left} entries={data.entries}/></details>
+      <h2>
+        我的便签 <small>{shownCount} 条记录</small>
+      </h2>
       <nav>
         {["all", ...Object.keys(icons)].map((k) => (
           <button
@@ -288,7 +414,16 @@ function App() {
           </button>
         ))}
         <span />
-        <label>
+        <label className="related-switch">
+          相关推荐
+          <input
+            type="checkbox"
+            role="switch"
+            checked={relatedEnabled}
+            onChange={(e) => changeRelated(e.target.checked)}
+          />
+        </label>
+        <label className="record-search">
           <Search size={17} />
           <input
             type="search"
@@ -305,29 +440,86 @@ function App() {
       {tab === "get_todos" && (
         <button onClick={() => filter("all")}>仅看未完成待办 ×</button>
       )}
-      {rows.map((i) => {
-        const Icon = icons[i.tool];
-        return (
-          <div className={"row " + (i.done ? "done" : "")} key={i.id}>
-            <Icon size={20} />
-            <div>
-              <small>
-                {names[i.tool]}　{date(i.created)}
-              </small>
-              <div>{i.body}</div>
+      <div className="topics">
+        {Array.from(
+          new Set(data.entries.map((i) => i.topic).filter(Boolean)),
+        ).map((t) => (
+          <button
+            key={t}
+            aria-pressed={topic === t}
+            onClick={() => {
+              select("note");
+              group(topic === t ? "" : t);
+            }}
+          >
+            # {t}
+          </button>
+        ))}
+      </div>
+      <div className="board">
+        {[
+          ...visibleVoice.map(item => ({item, timestamp:item.captured, pinned:voiceEntries.get(item.id)?.pinned})),
+          ...otherRows.map(entry => ({entry, timestamp:entry.created, pinned:entry.pinned})),
+        ].sort((a,b)=>Number(Boolean(b.pinned))-Number(Boolean(a.pinned)) || Date.parse(b.timestamp)-Date.parse(a.timestamp)).map(({item,entry:i}) => {
+          if (item) return <VoiceCard key={item.id} entry={voiceEntries.get(item.id)}
+            enabled={relatedEnabled} {...{item,change,date,open}}/>;
+          const Icon = icons[i.tool],
+            note = i.tool === "note";
+          return (
+            <div
+              className={
+                "row " + (note ? "note-card " : "") + (i.done ? "done " : "") + (i.pinned ? "pinned" : "")
+              }
+              key={i.id}
+            >
+              {note && <CardOpen label={i.body} open={() => open(i.voice?.id && voiceNotes.some(v=>v.id===i.voice.id) ? i.voice.id : i.id)}/>}
+              <div className="meta">
+                <Icon size={16} />
+                {note ? (i.voice ? "语音便签" : "便签") : names[i.tool]}
+                {i.topic && <span className="note-topic">{i.topic}</span>}
+                <span className="meta-spacer" />
+                {note ? (
+                  <PinButton note={i} change={change} />
+                ) : (
+                  <button onClick={() => toggle(i)}>
+                    {i.done ? <Check /> : <Square size={18} />}
+                    {i.done ? "已完成" : "完成"}
+                  </button>
+                )}
+              </div>
+              {note ? (
+                <p className="excerpt">{i.body}</p>
+              ) : (
+                <div>{i.body}</div>
+              )}
               {i.due && <b>提醒时间 · {date(i.due)}</b>}
+              {relatedEnabled && i.suggestion && (
+                <button
+                  className="hint card-action"
+                  onClick={() => change(i, { topic: i.suggestion })}
+                >
+                  <span>✧　建议归入「{i.suggestion}」 ＋</span>
+                </button>
+              )}
+              <small>{date(i.created)}</small>
             </div>
-            <span />
-            {i.tool !== "note" && (
-              <button onClick={() => toggle(i)}>
-                {i.done ? <Check /> : <Square size={18} />}
-                {i.done ? "已完成" : "完成"}
-              </button>
-            )}
-          </div>
-        );
-      })}
-      {!rows.length && (
+          );
+        })}
+      </div>
+      {(current || currentVoice) && (
+        <Sheet
+          remaining={data.left}
+          key={selected}
+          voiceItem={currentVoice}
+          account={account}
+          note={current}
+          entries={data.entries}
+          enabled={relatedEnabled}
+          close={() => open(null)}
+          {...{ change, api, merge, date,open,refresh }}
+        />
+      )}
+      {!shownCount && (
         <aside>
           <NotebookPen />
           <h3>
@@ -343,4 +535,4 @@ function App() {
     </main>
   );
 }
-createRoot(document.getElementById("root")).render(<App />);
+createRoot(document.getElementById("root")).render(<PilotAccess Workspace={App} />);

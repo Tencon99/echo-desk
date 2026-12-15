@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:$HOME/.local/node/bin:$PATH"
-if [[ ! -x .venv/bin/uvicorn || ! -f dist/index.html ]]; then
+if [[ ! -x .venv/bin/uvicorn || ! -f dist/index.html || ! -f admin-dist/index.html ]]; then
   uv venv --allow-existing --python 3.12
   uv pip install -r requirements.txt
   npm ci
