@@ -11,10 +11,12 @@ class QuotaUpdates {
     this.onQuota, {
     http.Client Function()? clientFactory,
     this.headers = const {},
+    this.onUnlimited,
     this.retryDelay = const Duration(seconds: 5),
   }) : clientFactory = clientFactory ?? (() => http.Client());
   final String base;
   final void Function(int) onQuota;
+  final void Function(bool)? onUnlimited;
   final http.Client Function() clientFactory;
   final Duration retryDelay;
   final Map<String, String> headers;
@@ -38,7 +40,15 @@ class QuotaUpdates {
     try {
       final item = jsonDecode(json);
       final value = item is Map ? item['remaining'] : null;
-      if (value is int && value >= 0) onQuota(value);
+      if (item is Map &&
+          item['plan'] == 'pro' &&
+          item.containsKey('remaining') &&
+          value == null) {
+        onUnlimited?.call(true);
+      } else if (value is int && value >= 0) {
+        onUnlimited?.call(false);
+        onQuota(value);
+      }
     } on FormatException {
       // A malformed event cannot prevent future snapshots.
     }

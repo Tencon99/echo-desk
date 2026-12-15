@@ -39,6 +39,33 @@ void main() {
     expect(seen, [10, 15, 10]);
   });
 
+  test('Pro null quota is unlimited, not zero; Free zero stays zero', () async {
+    final channel = StreamController<List<int>>();
+    final amounts = <int>[];
+    final unlimited = <bool>[];
+    final updates = QuotaUpdates(
+      'http://test',
+      amounts.add,
+      onUnlimited: unlimited.add,
+      clientFactory: () => MockClient.streaming(
+        (_, __) async => http.StreamedResponse(
+          channel.stream,
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        ),
+      ),
+    );
+    updates.start();
+    await Future<void>.delayed(Duration.zero);
+    channel.add(utf8.encode('data: {"plan":"pro","remaining":null}\n\n'));
+    channel.add(utf8.encode('data: {"plan":"free","remaining":0}\n\n'));
+    await Future<void>.delayed(Duration.zero);
+    expect(unlimited, [true, false]);
+    expect(amounts, [0]);
+    updates.stop();
+    await channel.close();
+  });
+
   test('falls back to quota snapshot on old server', () async {
     final done = Completer<int>();
     final paths = <String>[];

@@ -445,7 +445,7 @@ export default function Meeting({
         current = null;
         setRemaining(out.remaining);
         await refresh().catch(() => {});
-        if (!out.remaining) break;
+        if (out.remaining === 0) break;
       }
     } catch (e) {
       if (navigator.onLine && current?.job?.state === "queued") {

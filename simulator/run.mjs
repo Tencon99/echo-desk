@@ -1,3 +1,4 @@
+import {startBoardAppRelay} from './board-app-relay.mjs';
 import { boardAudio } from './board-audio.mjs';
 import { startDeviceMqtt } from './device-mqtt.mjs';
 import { nativeBridge } from './native-mac/bridge.mjs';
@@ -19,6 +20,8 @@ const verify = process.env.ECHO_VERIFY === '1';
 const summarize = process.env.ECHO_SUMMARY === '1';
 const liveMic = process.env.ECHO_MIC === '1';
 const board = process.env.ECHO_BOARD_AUDIO === "1";
+const relayMode = process.env.ECHO_BOARD_APP_RELAY === "1";
+if(relayMode && (!board || mode !== "--serial"))throw Error("App 中继仅用于板端串口演示");
 const mqttEnabled = process.env.ECHO_DEVICE_MQTT === "1";
 if (mqttEnabled && (!board || mode !== "--serial")) throw Error("设备 MQTT 只用于板端串口演示");
 const native = process.env.ECHO_NATIVE_MAC === '1';
@@ -53,7 +56,7 @@ if(liveMic && (mode !== '--serial' || verify || summarize || process.argv[3])) {
 }
 const work = mkdtempSync(join(tmpdir(), 'echo-simulator-'));
 let boardDb;
-if (process.env.ECHO_BOARD_RESUME_DATA) {
+if (!relayMode && process.env.ECHO_BOARD_RESUME_DATA) {
   if (!board || mode !== '--serial') throw Error('只有板端验收模式可以复用验收库');
   boardDb = realpathSync(process.env.ECHO_BOARD_RESUME_DATA);
   const folder = dirname(boardDb);
@@ -82,12 +85,12 @@ if (!liveMic && !board && process.argv[3]) {
   execFileSync('say',['-v','Tingting','-o',aiff,transcript]);
   execFileSync('ffmpeg',['-v','error','-i',aiff,'-ac','1','-ar','48000','-c:a','pcm_s16le',wav],{stdio:'inherit'});
 }
-const web = nativePersistent ? null : spawn(join(root,'.venv/bin/python'),[join(root,'simulator/serve.py')],{
+const web = nativePersistent || relayMode ? null : spawn(join(root,'.venv/bin/python'),[join(root,'simulator/serve.py')],{
   cwd:root, env:{...process.env,ECHO_DATA:boardDb || nativeDb || join(work,'db'), ECHO_BRIDGE_TOKEN:bridgeToken}, stdio:['ignore','pipe','inherit'],
 });
 let webDead = false;
 web?.on('exit',()=>webDead=true);
-let browser, serial, nativeCapture, deviceMqtt, closing=false;
+let browser, serial, nativeCapture, deviceMqtt, appRelay, closing=false;
 const shutdown = async () => {
   if(closing) return; closing=true;
   serial?.kill();
@@ -115,13 +118,13 @@ try { runner: {
     });
     if (!res.ok) throw Error('设备状态写入失败 (HTTP ' + res.status + ')');
   };
-  if (mqttEnabled) {
+  if (mqttEnabled && !relayMode) {
     deviceMqtt = await startDeviceMqtt(statusToBackend, error => console.error('MQTT 状态转发失败:', error.message));
     console.log('设备状态使用本机 MQTT（仅回环）；录音文件仍走 HTTP');
   }
   let lastReportError = 0;
   report = async (state = deviceState, capture) => {
-    if (!bridgeToken) return;
+    if (!bridgeToken || relayMode) return;
     if (capture !== undefined || state !== deviceState) lastCapture = capture || null;
     deviceState = state;
     const payload = {state, ...(lastCapture || {}), ...(board || native ? {link:state === 'disconnected' ? 'disconnected' : lastBeat && Date.now()-lastBeat<6500 ? 'connected' : 'stale'} : {})};
@@ -148,8 +151,12 @@ try { runner: {
   if (board) {
     if (mode !== '--serial') throw Error('板端音频仅接收仿真串口');
     const duration = Math.min(14*3600, Math.max(300, Number(process.env.ECHO_BOARD_KEEPALIVE_SECONDS) || 1200));
-    const cap = setTimeout(() => void shutdown(), duration*1000);
-    console.log('Wokwi 板端音频查看页',origin,'（浏览器和 Mac 均不收音）');
+    const cap = relayMode ? null : setTimeout(() => void shutdown(), duration*1000);
+    if(relayMode){
+      appRelay=await startBoardAppRelay({dir:process.env.ECHO_BOARD_RELAY_DIR||join(process.env.HOME,'.echo-board-relay'),
+        token:process.env.ECHO_BOARD_RELAY_TOKEN||'',port:Number(process.env.ECHO_BOARD_RELAY_PORT||18792)});
+      console.log('App 录音中继 http://127.0.0.1:'+appRelay.port+'（不直传云端）');
+    } else console.log('Wokwi 板端音频查看页',origin,'（浏览器和 Mac 均不收音）');
     const pulse = setInterval(() => {
       const alive = Boolean(lastBeat && Date.now()-lastBeat<6500);
       if (alive || lastBoardLink !== alive) void report().catch(() => {});
@@ -159,10 +166,14 @@ try { runner: {
       while(!closing && !webDead) {
         lastBeat=0;
         serial = spawn(process.env.ECHO_PYSERIAL || join(process.env.HOME,'Library/Caches/EchoDesk/simulator-python/bin/python'),
-          [join(root,'simulator/micropython/load.py'),'--follow'],{stdio:['ignore','pipe','inherit']});
-        const stream=createInterface({input:serial.stdout});
+          [join(root,'simulator/micropython/load.py'),'--follow'],{stdio:['pipe','pipe','inherit'],env:{...process.env,ECHO_BOARD_ACK_STDIN:'1'}});
+        const link=serial;
+        link.stdin.on('error',()=>{});
+        const stream=createInterface({input:link.stdout});
         let armed=false;
-        const capture=boardAudio({origin,report,summarize:true});
+        const capture=boardAudio({origin,report,summarize:!relayMode,defer:true,acceptClip:appRelay?.accept,ack:id=>{
+          if(link.stdin.writable)link.stdin.write('ECHO/1 ACK '+id+'\n');
+        }});
         stream.on('line',() => {lastBeat=Date.now();});
         try {
           for await (const raw of stream) {
@@ -188,7 +199,7 @@ try { runner: {
     break runner;
   }
   if(native){
-    nativeCapture=await nativeBridge({origin:pilotOrigin||origin,work,report,fixture:nativeFixture?wav:null,summarize:micAuto||summarize,deviceHeaders:pilotHeaders});
+    nativeCapture=await nativeBridge({origin:pilotOrigin||origin,work,report,fixture:nativeFixture?wav:null,summarize:micAuto||summarize,deviceHeaders:pilotHeaders,spoolDir:process.env.ECHO_NATIVE_SPOOL_DIR});
     console.log('录音查看页',pilotOrigin||origin,'（浏览器不负责录音）');
     if(nativeFixture){
       lastBeat=Date.now();

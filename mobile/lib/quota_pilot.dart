@@ -8,13 +8,21 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
+import 'package:record/record.dart';
+import 'pilot_capture.dart';
+import 'pilot_device_relay.dart';
 import 'quota_updates.dart';
 import 'quota_pilot_device.dart';
 
 /// The pilot intentionally bypasses the legacy, shared on-device draft store.
 class PilotQuotaScreen extends StatefulWidget {
-  const PilotQuotaScreen({super.key, required this.host});
+  const PilotQuotaScreen({
+    super.key,
+    required this.host,
+    this.documentsForTest,
+  });
   final String host;
+  final Future<Directory> Function()? documentsForTest;
   @override
   State<PilotQuotaScreen> createState() => _PilotQuotaScreenState();
 }
@@ -28,6 +36,7 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
   String noteError = '';
   String? cookie, name;
   int? remaining;
+  bool unlimited = false;
   int generation = 0;
   List<String> notes = [];
   bool busy = false;
@@ -45,6 +54,18 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
   final deleting = <String>{};
   static const processingStages = {'saving', 'transcribing', 'summarizing'};
   int _voiceRequest = 0;
+  AudioRecorder? phoneRecorder;
+  Timer? captureLimit, retryUploads;
+  bool capturing = false, changingCapture = false, syncingCaptures = false;
+  bool captureForeground = true;
+  bool organizeCapture = true;
+  PilotDeviceRelay? simulatorRelay;
+  Timer? relayPolling;
+  bool fetchingRelay = false, relayOnline = false;
+  String relayError = '';
+  List<PilotCapture> captures = [];
+  String captureNotice = '';
+  String? capturePlaying;
   String? accountId;
   String? voiceSignature;
   Map<String, String> get sessionHeaders => {
@@ -85,6 +106,10 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
     WidgetsBinding.instance.removeObserver(this);
     quota?.stop();
     device?.stop();
+    retryUploads?.cancel();
+    relayPolling?.cancel();
+    captureLimit?.cancel();
+    unawaited(phoneRecorder?.dispose());
     unawaited(playComplete?.cancel());
     unawaited(
       clearAudio().whenComplete(() async {
@@ -98,10 +123,16 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    captureForeground = state == AppLifecycleState.resumed;
+    if (captureForeground) {
       quota?.start();
       device?.start();
-      if (cookie != null) unawaited(loadVoiceNotes());
+      if (cookie != null) {
+        unawaited(loadVoiceNotes());
+        unawaited(loadNotes());
+        unawaited(syncCaptures());
+        unawaited(readSimulatorRelay());
+      }
     } else {
       quota?.stop();
       device?.stop();
@@ -140,12 +171,29 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
       keyInput.clear();
       cookie = found;
       accountId = (data['account'] ?? data)['id']?.toString();
-      setState(
-        () => name = (data['account'] ?? data)['display_name'] as String,
-      );
-      quota = QuotaUpdates(widget.host, (n) {
-        if (mounted && token == generation) setState(() => remaining = n);
-      }, headers: sessionHeaders)..start();
+      setState(() {
+        final account = (data['account'] ?? data) as Map;
+        name = account['display_name'] as String;
+        unlimited =
+            account['plan'] == 'pro' && account['ai_daily_limit'] == null;
+      });
+      quota = QuotaUpdates(
+        widget.host,
+        (n) {
+          if (mounted && token == generation) {
+            final becameAvailable = (remaining ?? 0) <= 0 && n > 0;
+            setState(() => remaining = n);
+            if (becameAvailable) unawaited(syncCaptures());
+          }
+        },
+        headers: sessionHeaders,
+        onUnlimited: (value) {
+          if (mounted && token == generation && value != unlimited) {
+            setState(() => unlimited = value);
+            if (value) unawaited(syncCaptures());
+          }
+        },
+      )..start();
       device = PilotDeviceUpdates(Uri.parse(widget.host), sessionHeaders, (
         snapshot,
       ) {
@@ -160,6 +208,11 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
       })..start();
       unawaited(loadVoiceNotes());
       unawaited(loadNotes());
+      unawaited(readCaptures());
+      retryUploads?.cancel();
+      retryUploads = Timer.periodic(const Duration(seconds: 25), (_) {
+        unawaited(syncCaptures());
+      });
     } catch (_) {
       if (mounted && token == generation) {
         setState(() => error = '暂时无法登录，请稍后重试。');
@@ -197,6 +250,13 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
   }
 
   void logout() {
+    // 录音过程中不切换账号，避免把未结束的文件归给其他账号。
+    if (capturing || changingCapture) return;
+    retryUploads?.cancel();
+    relayPolling?.cancel();
+    simulatorRelay = null;
+    relayOnline = false;
+    relayError = '';
     final retired = cookie;
     final headers = sessionHeaders;
     generation++;
@@ -212,7 +272,11 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
     cookie = null;
     setState(() {
       name = null;
+      captures = [];
+      captureNotice = '';
+      capturePlaying = null;
       remaining = null;
+      unlimited = false;
       notes = [];
       voiceNotes = [];
       voiceLoaded = false;
@@ -330,11 +394,55 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
     }
   }
 
+  // Cache only device recordings explicitly played in this account session.
+  Future<File?> playbackCacheFile(String id) async {
+    final scope = accountId;
+    if (scope == null ||
+        !voiceNotes.any(
+          (note) => note['id'] == id && isDeviceRecording(note),
+        )) {
+      return null;
+    }
+    final accountDirectory = await captureDirectory(scope);
+    final media = Directory('${accountDirectory.path}/device-cache');
+    try {
+      await media.create(recursive: true);
+      return File('${media.path}/$id.wav');
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  Future<void> playCloudSource(String id, Source source, int token) async {
+    if (!mounted || token != generation) return;
+    if (player == null) {
+      player = AudioPlayer();
+      playComplete = player!.onPlayerComplete.listen((_) {
+        if (mounted)
+          setState(() {
+            playing = null;
+            capturePlaying = null;
+          });
+        unawaited(clearAudio());
+      });
+    }
+    await player!.play(source);
+    if (!mounted || token != generation) {
+      await clearAudio();
+      return;
+    }
+    setState(() => playing = id);
+  }
+
   Future<void> replay(String id) async {
     if (cookie == null || loadingAudio != null) return;
     if (playing == id) {
       await clearAudio();
-      if (mounted) setState(() => playing = null);
+      if (mounted)
+        setState(() {
+          playing = null;
+          capturePlaying = null;
+        });
       return;
     }
     if (!RegExp(r'^[0-9a-fA-F-]{36}$').hasMatch(id)) return;
@@ -344,11 +452,18 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
     setState(() {
       loadingAudio = id;
       playing = null;
+      capturePlaying = null;
       voiceError = '';
     });
     try {
       await clearAudio();
       if (!mounted || token != generation) return;
+      final disk = await playbackCacheFile(id);
+      if (disk != null && await disk.exists() && await disk.length() > 0) {
+        if (!mounted || token != generation) return;
+        await playCloudSource(id, DeviceFileSource(disk.path), token);
+        return;
+      }
       final reply = await client
           .send(
             http.Request('GET', endpoint('recordings/$id/audio'))
@@ -396,19 +511,37 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
         if (!mounted || token != generation) return;
         source = DeviceFileSource(file.path, mimeType: mime);
       }
-      if (player == null) {
-        player = AudioPlayer();
-        playComplete = player!.onPlayerComplete.listen((_) {
-          if (mounted) setState(() => playing = null);
-          unawaited(clearAudio());
-        });
+      if (disk != null &&
+          source is DeviceFileSource &&
+          (mime == 'audio/wav' || mime == 'audio/x-wav')) {
+        try {
+          final copy = await File(source.path).copy('${disk.path}.part');
+          if (!mounted || token != generation) {
+            await copy.delete();
+            return;
+          }
+          final cached = await copy.rename(disk.path);
+          final items =
+              disk.parent
+                  .listSync(followLinks: false)
+                  .whereType<File>()
+                  .where((file) => file.path.endsWith('.wav'))
+                  .toList()
+                ..sort(
+                  (a, b) =>
+                      b.lastModifiedSync().compareTo(a.lastModifiedSync()),
+                );
+          for (final old in items.skip(8)) {
+            if (old.path != cached.path) await old.delete();
+          }
+
+          await clearAudio();
+          source = DeviceFileSource(cached.path, mimeType: mime);
+        } on FileSystemException {
+          // The original temporary copy is still available for playback.
+        }
       }
-      await player!.play(source);
-      if (!mounted || token != generation) {
-        await clearAudio();
-        return;
-      }
-      setState(() => playing = id);
+      await playCloudSource(id, source, token);
     } catch (_) {
       if (mounted && token == generation) {
         await clearAudio();
@@ -423,14 +556,18 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
   }
 
   /// 确认后删除服务端原音及此录音生成的便签，不触碰独立待办。
-  Future<void> deleteDeviceRecording(String id) async {
+  Future<void> deleteDeviceRecording(String id, {bool relayed = false}) async {
     if (deleting.contains(id) || cookie == null) return;
     final token = generation;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('删除设备录音？'),
-        content: const Text('原始录音和对应语音便签会从所有设备移除，无法恢复。独立待办会保留。'),
+        content: Text(
+          relayed
+              ? '删除录音后无法回放，已生成的便签和待办仍会保留。'
+              : '原始录音和对应语音便签会从所有设备移除，无法恢复。独立待办会保留。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -458,9 +595,9 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
         if (!mounted || token != generation) return;
         setState(() => playing = null);
       }
-      final uri = endpoint(
-        'recordings/${Uri.encodeComponent(id)}',
-      ).replace(queryParameters: const {'source': 'device'});
+      final uri = endpoint('recordings/${Uri.encodeComponent(id)}').replace(
+        queryParameters: {'source': relayed ? 'simulator_relay' : 'device'},
+      );
       final response = await request(
         'DELETE',
         uri,
@@ -478,11 +615,29 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
       if (response.statusCode == 204) {
         // 使删除前的旧列表响应失效，不让它重新显示已删除的记录。
         _voiceRequest++;
+        try {
+          final cached = await playbackCacheFile(id);
+          if (cached != null && await cached.exists()) await cached.delete();
+          final scope = accountId;
+          if (relayed && scope != null) {
+            final dir = await captureDirectory(scope);
+            final local = PilotCapture(File('${dir.path}/$id.wav'));
+            if (local.source == 'simulator_relay') {
+              local.job.disable();
+              if (await local.clip.exists()) await local.clip.delete();
+              if (await local.job.sidecar.exists())
+                await local.job.sidecar.delete();
+            }
+          }
+        } on FileSystemException {
+          // Remote deletion is already confirmed.
+        }
+        if (!mounted || token != generation) return;
         setState(() {
           voiceNotes.removeWhere((note) => note['id'] == id);
           if (expandedDeviceRecording == id) expandedDeviceRecording = null;
         });
-        await Future.wait([loadNotes(), loadVoiceNotes()]);
+        await Future.wait([loadNotes(), loadVoiceNotes(), readCaptures()]);
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -504,7 +659,8 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
   }
 
   bool isDeviceRecording(Map<String, dynamic> note) =>
-      note['from_device'] == true && note['audio_available'] == true;
+      (note['from_device'] == true || note['source'] == 'simulator_relay') &&
+      note['audio_available'] == true;
 
   Widget deviceSection() {
     final recordings = voiceNotes.where(isDeviceRecording).toList();
@@ -612,7 +768,10 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
                                 loadingAudio == id ||
                                 processingStages.contains(note['stage'])
                             ? null
-                            : () => deleteDeviceRecording(id),
+                            : () => deleteDeviceRecording(
+                                id,
+                                relayed: note['source'] == 'simulator_relay',
+                              ),
                         icon: Icon(Icons.delete_outline, color: scheme.error),
                         label: Text(deleting.contains(id) ? '正在删除' : '删除录音'),
                       ),
@@ -700,7 +859,10 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
                       tooltip: deleting.contains(id) ? '正在删除' : '删除录音',
                       onPressed: deleting.contains(id) || loadingAudio == id
                           ? null
-                          : () => deleteDeviceRecording(id),
+                          : () => deleteDeviceRecording(
+                              id,
+                              relayed: note['source'] == 'simulator_relay',
+                            ),
                       icon: const Icon(Icons.delete_outline),
                     ),
                   const Icon(Icons.expand_more, semanticLabel: '点标题查看内容'),
@@ -720,13 +882,453 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
     );
   }
 
+  Future<void> configureSimulatorRelay() async {
+    final address = TextEditingController(text: 'http://127.0.0.1:18792');
+    final key = TextEditingController();
+    final turn = generation;
+    var failed = false;
+    final dialog = DialogRoute<PilotDeviceRelay>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialog) {
+          return AlertDialog(
+            title: const Text('连接本机模拟设备'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: address,
+                    decoration: const InputDecoration(labelText: '本机地址'),
+                  ),
+                  TextField(
+                    controller: key,
+                    obscureText: true,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    decoration: const InputDecoration(labelText: '设备配对密钥'),
+                  ),
+                  if (failed) const Text('请填写回环地址和有效配对密钥。'),
+                  const Text('录音先保存在 App，再与当前账号同步。'),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  try {
+                    Navigator.pop(
+                      context,
+                      PilotDeviceRelay(
+                        Uri.parse(address.text.trim()),
+                        key.text.trim(),
+                      ),
+                    );
+                  } catch (_) {
+                    setDialog(() => failed = true);
+                  }
+                },
+                child: const Text('连接'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    final setup = await Navigator.of(context, rootNavigator: true).push(dialog);
+    unawaited(
+      dialog.completed.whenComplete(() {
+        address.dispose();
+        key.dispose();
+      }),
+    );
+    if (!mounted || turn != generation || setup == null) return;
+    setState(() {
+      simulatorRelay = setup;
+      relayOnline = false;
+      relayError = '';
+    });
+    relayPolling?.cancel();
+    relayPolling = Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => unawaited(readSimulatorRelay()),
+    );
+    await readSimulatorRelay();
+  }
+
+  Future<void> readSimulatorRelay() async {
+    final relay = simulatorRelay;
+    final scope = accountId;
+    final turn = generation;
+    if (relay == null || scope == null || fetchingRelay || !captureForeground)
+      return;
+    bool active() =>
+        mounted &&
+        turn == generation &&
+        simulatorRelay == relay &&
+        captureForeground;
+    fetchingRelay = true;
+    try {
+      await relay.collect(await captureDirectory(scope), active: active);
+      if (!active()) return;
+      setState(() {
+        relayOnline = true;
+        relayError = '';
+      });
+      await readCaptures();
+      unawaited(syncCaptures());
+    } catch (_) {
+      if (active()) {
+        await readCaptures();
+        unawaited(syncCaptures());
+        if (active())
+          setState(() {
+            relayOnline = false;
+            relayError = '暂时无法读取模拟设备，请检查配对和连接。';
+          });
+      }
+    } finally {
+      fetchingRelay = false;
+    }
+  }
+
+  Widget simulatorRelayControls() => Row(
+    children: [
+      Expanded(
+        child: Text(
+          simulatorRelay == null
+              ? '本机模拟设备'
+              : relayOnline
+              ? '模拟桥已连接'
+              : '模拟桥未连接',
+        ),
+      ),
+      TextButton(
+        onPressed: simulatorRelay == null
+            ? configureSimulatorRelay
+            : () {
+                relayPolling?.cancel();
+                setState(() {
+                  simulatorRelay = null;
+                  relayOnline = false;
+                  relayError = '';
+                });
+              },
+        child: Text(simulatorRelay == null ? '连接' : '断开'),
+      ),
+    ],
+  );
+
+  Future<Directory> captureDirectory(String scope) async {
+    final documents =
+        await (widget.documentsForTest?.call() ??
+            getApplicationDocumentsDirectory());
+    final key = base64Url.encode(utf8.encode(scope));
+    return Directory('${documents.path}/echo-pilot-capture/$key');
+  }
+
+  Future<void> readCaptures() async {
+    final scope = accountId;
+    final turn = generation;
+    if (scope == null) return;
+    try {
+      final found = await PilotCapture.list(await captureDirectory(scope));
+      if (mounted && turn == generation) setState(() => captures = found);
+    } catch (_) {
+      if (mounted && turn == generation) {
+        setState(() => captureNotice = '暂时无法读取本机录音。');
+      }
+    }
+  }
+
+  Future<void> toggleCapture() async {
+    final scope = accountId;
+    if (scope == null || changingCapture) return;
+    final turn = generation;
+    setState(() {
+      changingCapture = true;
+      captureNotice = '';
+    });
+    final recorder = phoneRecorder ??= AudioRecorder();
+    try {
+      if (capturing) {
+        captureLimit?.cancel();
+        final path = await recorder.stop();
+        if (!mounted || turn != generation) return;
+        setState(() => capturing = false);
+        if (path == null ||
+            !await File(path).exists() ||
+            await File(path).length() <= 44) {
+          setState(() => captureNotice = '没有录到声音，请重试。');
+          return;
+        }
+        final item = PilotCapture(File(path));
+        if (organizeCapture) item.job.enable(item.id);
+        await readCaptures();
+        unawaited(syncCaptures());
+      } else {
+        if (!await recorder.hasPermission()) {
+          if (mounted) setState(() => captureNotice = '请在系统设置中允许使用麦克风。');
+          return;
+        }
+        if (!mounted || turn != generation) return;
+        await clearAudio();
+        final dir = await captureDirectory(scope);
+        await dir.create(recursive: true);
+        if (!mounted || turn != generation) return;
+        final id = const Uuid().v4();
+        await recorder.start(
+          const RecordConfig(
+            encoder: AudioEncoder.wav,
+            sampleRate: 16000,
+            numChannels: 1,
+          ),
+          path: '${dir.path}/$id.wav',
+        );
+        if (mounted && turn == generation) {
+          setState(() {
+            capturing = true;
+            capturePlaying = null;
+            playing = null;
+          });
+          // 单声道 16k PCM 10 分钟约 19 MB，不超过试点网关限制。
+          captureLimit = Timer(const Duration(minutes: 10), () {
+            unawaited(toggleCapture());
+          });
+        }
+      }
+    } catch (_) {
+      if (mounted && turn == generation) {
+        final stillRecording = await recorder.isRecording().catchError(
+          (_) => false,
+        );
+        if (mounted && turn == generation) {
+          setState(() {
+            capturing = stillRecording;
+            captureNotice = '录音操作未完成，请重试。';
+          });
+        }
+      }
+    } finally {
+      if (mounted && turn == generation)
+        setState(() => changingCapture = false);
+    }
+  }
+
+  Future<void> syncCaptures() async {
+    final scope = accountId;
+    final turn = generation;
+    if (scope == null ||
+        !captureForeground ||
+        syncingCaptures ||
+        cookie == null)
+      return;
+    syncingCaptures = true;
+    final auth = sessionHeaders;
+    bool active() => mounted && turn == generation && captureForeground;
+    Future<Map<String, dynamic>> relay(
+      String method,
+      String path, {
+      String content = 'application/json',
+      List<int>? audio,
+      Object? json,
+    }) async {
+      if (!active()) throw StateError('会话已切换');
+      final uri = endpoint(path);
+      final client = http.Client();
+      try {
+        final req = http.Request(method, uri)
+          ..followRedirects = false
+          ..headers.addAll({
+            ...auth,
+            'Origin': uri.origin,
+            'X-Echo-Upload': '1',
+            'Content-Type': content,
+          });
+        if (audio != null) req.bodyBytes = audio;
+        if (json != null) req.body = jsonEncode(json);
+        final r = await client
+            .send(req)
+            .then(http.Response.fromStream)
+            .timeout(const Duration(seconds: 130));
+        if (!active()) throw StateError('会话已切换');
+        if (r.statusCode == 401) logout();
+        if (r.statusCode != 200) throw HttpException('录音同步失败', uri: uri);
+        return Map<String, dynamic>.from(jsonDecode(r.body) as Map);
+      } finally {
+        client.close();
+      }
+    }
+
+    try {
+      final pending = await PilotCapture.list(await captureDirectory(scope));
+      for (final item in pending.reversed) {
+        if (!active()) break;
+        if (item.status != 'queued') continue;
+        if (item.isUploaded &&
+            !unlimited &&
+            (remaining == null || remaining == 0))
+          continue;
+        try {
+          await item.synchronize(
+            active: active,
+            canOrganize: () =>
+                unlimited || (remaining != null && remaining! > 0),
+            upload: () async {
+              final captured = (await item.clip.lastModified())
+                  .toUtc()
+                  .toIso8601String();
+              await relay(
+                'PUT',
+                'recordings/${item.id}?captured=${Uri.encodeQueryComponent(captured)}${item.source == 'simulator_relay' ? '&source=simulator_relay' : ''}',
+                content: 'audio/wav',
+                audio: await item.clip.readAsBytes(),
+              );
+            },
+            transcribe: (file) async =>
+                (await relay(
+                      'POST',
+                      'audio',
+                      content: 'audio/wav',
+                      audio: await file.readAsBytes(),
+                    ))['transcript']
+                    as String,
+            organize: (id, text) async {
+              await relay(
+                'PUT',
+                'recordings/$id/transcript',
+                json: {'text': text},
+              );
+              final finished = await relay(
+                'POST',
+                'agent/execute',
+                json: {'id': id, 'text': text},
+              );
+              if (mounted &&
+                  turn == generation &&
+                  finished['remaining'] is int) {
+                setState(() => remaining = finished['remaining'] as int);
+              }
+            },
+          );
+          if (active()) {
+            await Future.wait([readCaptures(), loadVoiceNotes(), loadNotes()]);
+          }
+        } catch (_) {
+          if (active()) setState(() => captureNotice = '录音已留在本机，稍后会重新尝试同步。');
+        }
+      }
+    } catch (_) {
+      if (active()) setState(() => captureNotice = '暂时无法读取本机录音。');
+    } finally {
+      syncingCaptures = false;
+    }
+  }
+
+  Future<void> playCapture(PilotCapture item) async {
+    if (capturing || changingCapture) return;
+    final turn = generation;
+    try {
+      final wasPlaying = capturePlaying == item.id;
+      await clearAudio();
+      if (!mounted || turn != generation) return;
+      setState(() {
+        capturePlaying = null;
+        playing = null;
+      });
+      if (wasPlaying) return;
+      if (player == null) {
+        player = AudioPlayer();
+        playComplete = player!.onPlayerComplete.listen((_) {
+          if (mounted)
+            setState(() {
+              capturePlaying = null;
+              playing = null;
+            });
+          unawaited(clearAudio());
+        });
+      }
+      await player!.play(
+        DeviceFileSource(item.clip.path, mimeType: 'audio/wav'),
+      );
+      if (mounted && turn == generation)
+        setState(() => capturePlaying = item.id);
+    } catch (_) {
+      if (mounted && turn == generation)
+        setState(() => captureNotice = '无法播放本机录音。');
+    }
+  }
+
+  Widget phoneCaptureSection() => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      const SizedBox(height: 12),
+      FilledButton.icon(
+        onPressed: changingCapture ? null : toggleCapture,
+        icon: Icon(capturing ? Icons.stop : Icons.mic_none),
+        label: Text(capturing ? '结束并保存' : '录一条语音便签'),
+      ),
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        value: organizeCapture,
+        onChanged: changingCapture
+            ? null
+            : (value) => setState(() => organizeCapture = value),
+        title: const Text('联网后自动整理'),
+      ),
+      if (!unlimited && remaining == 0) const Text('今天的整理次数已用完，仍可录音和回放。'),
+      if (captureNotice.isNotEmpty) Text(captureNotice),
+      for (final item in captures.where((item) => item.status != 'done'))
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: IconButton(
+            tooltip: capturePlaying == item.id ? '停止播放' : '播放本机录音',
+            onPressed: capturing ? null : () => playCapture(item),
+            icon: Icon(
+              capturePlaying == item.id ? Icons.stop : Icons.play_arrow,
+            ),
+          ),
+          title: Text(
+            MaterialLocalizations.of(
+              context,
+            ).formatShortDate(item.clip.lastModifiedSync()),
+          ),
+          subtitle: Text(
+            item.status == 'queued'
+                ? (item.isUploaded ? '录音已同步 · 等待整理' : '等待同步')
+                : '保存在本机',
+          ),
+          trailing: TextButton(
+            onPressed: () {
+              if (item.status == 'queued') {
+                item.job.disable();
+              } else {
+                item.job.resume();
+                item.job.enable(item.id);
+                unawaited(syncCaptures());
+              }
+              setState(() {});
+            },
+            child: Text(item.status == 'queued' ? '暂停同步' : '联网后整理'),
+          ),
+        ),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
       title: const Text('回响笔记 · 试点'),
       actions: [
         if (name != null)
-          TextButton(onPressed: logout, child: const Text('退出')),
+          TextButton(
+            onPressed: capturing || changingCapture ? null : logout,
+            child: const Text('退出'),
+          ),
       ],
     ),
     body: name == null
@@ -758,13 +1360,17 @@ class _PilotQuotaScreenState extends State<PilotQuotaScreen>
               children: [
                 Text(name!),
                 Text(
-                  remaining == null
+                  unlimited
+                      ? 'Pro · AI 整理不限次数'
+                      : remaining == null
                       ? '正在读取 AI 整理次数'
                       : 'AI 整理 · 今天还能用 $remaining 次',
                 ),
-                const Text('生成摘要和待办计 1 次，手动保存不扣。'),
+                phoneCaptureSection(),
                 const Divider(),
                 deviceSection(),
+                simulatorRelayControls(),
+                if (relayError.isNotEmpty) Text(relayError),
                 const Divider(),
                 const Text('语音便签'),
                 if (voiceError.isNotEmpty) Text(voiceError),

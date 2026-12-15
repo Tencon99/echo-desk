@@ -20,8 +20,8 @@ class OfflineJob {
     temporary.renameSync(sidecar.path);
   }
 
-  void enable(String id) {
-    if (read() == null) write({'id': id, 'state': 'queued'});
+  void enable(String id, {String? source}) {
+    if (read() == null) write({'id': id, 'state': 'queued', 'source': ?source});
   }
 
   void disable() {

@@ -4,7 +4,7 @@
 
 [早期单人模式视频](docs/demo.mp4) · [需求与验收](docs/PRD.md) · [开发记录和回滚](docs/工程记录.md)
 
-[手机端运行与验证](mobile/README.md) · [录音保存说明](docs/本机录音.md)
+[手机端运行与验证](mobile/README.md) · [试用验收清单](docs/PILOT_ACCEPTANCE.md) · [录音保存说明](docs/本机录音.md)
 
 ## 选择演示入口
 

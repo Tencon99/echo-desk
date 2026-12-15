@@ -4,7 +4,7 @@ import {requestId} from "./request-id.js";
 
 const types = {wav:"audio/wav",webm:"audio/webm",ogg:"audio/ogg",mp4:"audio/mp4",m4a:"audio/mp4",mp3:"audio/mpeg",aac:"audio/aac",flac:"audio/flac"};
 const mimes = new Set([...Object.values(types),"audio/x-m4a"]);
-const maxBytes = 100 * 1024 * 1024;
+const maxBytes = 25 * 1024 * 1024;
 export default function PilotVoice({account, remaining, onSessionLost, onChanged}) {
   const [phase, setPhase] = useState("");
   const [rec, setRec] = useState("idle");
@@ -33,7 +33,8 @@ export default function PilotVoice({account, remaining, onSessionLost, onChanged
     const guessed = types[name.split(".").pop()?.toLowerCase()];
     const type = blob.type?.split(";")[0].toLowerCase();
     if (!mimes.has(type) && !guessed) return setError("请选择 WAV、M4A、MP3、WebM、OGG、AAC 或 FLAC 音频。");
-    if (!blob.size || blob.size > maxBytes) return setError("请选择非空且不超过 100 MB 的录音。");
+    if (!blob.size || blob.size > maxBytes) return setError("请选择非空且不超过 25 MB 的录音。");
+    setConsent(remaining !== 0);
     setDraft({blob, type:mimes.has(type) ? type : guessed, id:requestId(), captured:new Date().toISOString()});
   }
   async function start() {
@@ -50,7 +51,7 @@ export default function PilotVoice({account, remaining, onSessionLost, onChanged
         size += data.size;
         if (size > maxBytes) {
           failed = true;
-          setError("录音超过 100 MB，请分段录制。");
+          setError("录音超过 25 MB，请分段录制。");
           if (r.state !== "inactive") r.stop();
         } else if (data.size) chunks.push(data);
       };
@@ -77,6 +78,7 @@ export default function PilotVoice({account, remaining, onSessionLost, onChanged
   // 用同一个编号同步原音、保存转写、整理；失败保留当前步骤，避免重试造成重复扣次。
   async function save() {
     if (!draft || active.current || rec !== "idle") return;
+    const wantsAI = consent && (remaining !== 0 || draft.executeAttempted);
     const job = {...draft}, control = new AbortController();
     active.current = control;
     setError(""); setMessage("");
@@ -95,13 +97,13 @@ export default function PilotVoice({account, remaining, onSessionLost, onChanged
         job.synced = true;
         if (live.current) { setDraft({...job}); onChanged(); }
       }
-      if (consent) {
+      if (wantsAI) {
         const quota = job.executeAttempted ? null : await call("agent/quota");
         if (quota?.remaining === 0) throw Object.assign(Error("今日整理次数已用完，原音已保存。"),{status:429});
         if (!job.transcript) {
           setPhase("正在转写…");
           const result = await call("audio","POST",job.blob,job.type);
-          if (!result.transcript?.trim()) throw Error("未听清录音里的文字。原音已保存，可直接回放。");
+          if (!result.transcript?.trim()) throw Error("没听清录音里的内容。可重试，或只保留原音。");
           job.transcript = result.transcript.trim();
           if (live.current) setDraft({...job});
         }
@@ -113,7 +115,7 @@ export default function PilotVoice({account, remaining, onSessionLost, onChanged
       }
       if (!live.current) return;
       setDraft(null); setConsent(false);
-      setMessage(consent ? "语音便签已保存并整理。" : "录音已保存，可在便签中回放。");
+      setMessage(wantsAI ? "语音便签已保存并整理。" : "录音已保存，可在便签中回放。");
       onChanged();
     } catch (e) {
       if (live.current && !control.signal.aborted && e.status !== 401) {
@@ -140,10 +142,10 @@ export default function PilotVoice({account, remaining, onSessionLost, onChanged
     {rec === "recording" && <p role="status">录音中</p>}
     {draft && <>
       <p>{draft.synced ? "原音已同步" : "录音已就绪"} · {(draft.blob.size/1024).toFixed(0)} KB</p>
-      <label><input type="checkbox" disabled={Boolean(phase) || (remaining === 0 && !consent)} checked={consent} onChange={e => setConsent(e.target.checked)}/>同时转写并整理摘要与待办（整理成功用 1 次）</label>
+      <label><input type="checkbox" disabled={Boolean(phase) || (remaining === 0 && !consent)} checked={consent} onChange={e => setConsent(e.target.checked)}/>转写并整理</label>
       {remaining === 0 && <small>今日整理次数已用完，仍可保存和回放原音。</small>}
       <div className="pilot-voice-actions">
-        <button type="button" disabled={Boolean(phase) || (consent && remaining === 0 && !draft.executeAttempted)} onClick={save}>{draft.synced && consent ? "重试整理" : "保存语音便签"}</button>
+        <button type="button" disabled={Boolean(phase)} onClick={save}>{draft.synced && consent && (remaining !== 0 || draft.executeAttempted) ? "重试整理" : "保存语音便签"}</button>
         <button type="button" disabled={Boolean(phase)} onClick={() => {setDraft(null); setError(""); setConsent(false);}}>{draft.synced ? "完成" : "放弃录音"}</button>
       </div>
     </>}

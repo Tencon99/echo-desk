@@ -14,6 +14,7 @@ from uuid import UUID, uuid4, uuid5
 import httpx
 from dotenv import dotenv_values
 from agent_admin import redact
+from pilot_auth import entitlement, FREE_DAILY_LIMIT
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
@@ -76,7 +77,7 @@ class AgentInput(BaseModel):
     text: str = Field(min_length=1, max_length=16000)
 
 
-BASE_QUOTA = 10
+BASE_QUOTA = FREE_DAILY_LIMIT
 MAX_DAILY_BONUS = 50
 QUOTA_LOCK = "SELECT pg_advisory_xact_lock(43171)"
 BEIJING_DAY = "(transaction_timestamp() AT TIME ZONE 'Asia/Shanghai')::date"
@@ -93,16 +94,24 @@ def quota_snapshot(db):
 
 
 def quota_view(db):
+    plan, base = "free", BASE_QUOTA
+    if db.execute("SELECT current_schema() LIKE 'pilot_%' AS pilot").fetchone()["pilot"]:
+        account = db.execute("""SELECT plan FROM public.pilot_accounts
+            WHERE schema_name=current_schema()""").fetchone()
+        if not account:
+            raise HTTPException(403,"无效的账户范围")
+        access = entitlement(account)
+        plan, base = access["plan"], access["ai_daily_limit"]
     row = quota_snapshot(db)
     used = max(0, row["completed"] - row["waived"])
-    return {"day":row["day"].isoformat(), "base":BASE_QUOTA, "granted":row["granted"],
+    return {"day":row["day"].isoformat(), "plan":plan, "base":base, "granted":row["granted"],
             "used":used, "reserved":row["reserved"],
-            "remaining":max(0, BASE_QUOTA+row["granted"]-used-row["reserved"])}
+            "remaining":None if base is None else max(0, base+row["granted"]-used-row["reserved"])}
 
 
 def left(db, *, include_reservations=False):
     row = quota_view(db)
-    return row["remaining"] if include_reservations else max(0, row["base"]+row["granted"]-row["used"])
+    return row["remaining"] if include_reservations or row["base"] is None else max(0, row["base"]+row["granted"]-row["used"])
 
 
 def admin_history(db):
@@ -114,6 +123,8 @@ def admin_history(db):
 
 def adjust_quota(db, id, action, amount, reason):
     db.execute(QUOTA_LOCK)
+    if quota_view(db)["plan"] == "pro":
+        raise HTTPException(409,"Pro 不限次数，无需调整额度")
     row = quota_snapshot(db)
     old = db.execute("SELECT id,run_day,action,amount,reason FROM agent_quota_audit WHERE id=%s", (id,)).fetchone()
     if old:
@@ -348,13 +359,15 @@ async def quota_updates(request, snapshot, initial, *, poll=1.5, heartbeat=10, l
             yield ": keepalive\n\n"
 
 
-def make_agent_router(connect):
+def make_agent_router(connect, *, pilot=False):
     router=APIRouter()
 
     @router.get("/api/agent/quota")
     def quota():
         with connect() as db:
-            return {"remaining":left(db)}
+            row = quota_view(db)
+            remaining = None if row["base"] is None else max(0,row["base"]+row["granted"]-row["used"])
+            return {"plan":row["plan"],"base":row["base"],"remaining":remaining} if pilot else {"remaining":remaining}
 
     @router.get("/api/agent/quota/events")
     async def quota_events(request: Request):
@@ -407,7 +420,7 @@ def make_agent_router(connect):
                     return {"id": str(payload.id), "remaining": left(db)} if device_only else customer_result(old["result"],left(db))
                 if old["state"]=="running" and old["leased"]:
                     raise HTTPException(409,"这段便签仍在处理中，请稍后重试")
-            if not left(db, include_reservations=True):
+            if left(db, include_reservations=True) == 0:
                 raise HTTPException(429,"今天可用的 AI 处理次数已用完")
             db.execute(f"""INSERT INTO agent_runs(id,digest,run_day,state,token,lease)
                 VALUES(%s,%s,{BEIJING_DAY},'running',%s,now()+interval '4 minutes')

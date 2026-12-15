@@ -4,13 +4,37 @@ import os
 import secrets
 from datetime import timedelta
 from uuid import UUID, uuid4
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from psycopg.rows import dict_row
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 COOKIE = "echo_pilot_session"
 SESSION_DAYS = 14
+FREE_DAILY_LIMIT = 10
+
+
+def entitlement(row):
+    plan = row["plan"]
+    return {"plan":plan, "ai_daily_limit":None if plan == "pro" else FREE_DAILY_LIMIT}
+
+
+class PlanAdjustment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    plan: Literal["free", "pro"]
+
+
+def set_plan(connect_public, account_id, payload):
+    from agent_runner import QUOTA_LOCK
+    with connect_public() as db:
+        db.execute(QUOTA_LOCK)
+        row = db.execute("""UPDATE public.pilot_accounts SET plan=%s
+            WHERE id=%s RETURNING id,display_name,plan""",
+            (payload.plan,account_id)).fetchone()
+        if not row:
+            raise HTTPException(404,"找不到这个试用账户")
+    return {"id":str(row["id"]),"display_name":row["display_name"],**entitlement(row)}
 
 
 def digest(value):
@@ -23,6 +47,7 @@ def init_registry(db):
         schema_name text NOT NULL UNIQUE CHECK(schema_name ~ '^pilot_[0-9a-f]{32}$'),
         recovery_hash text UNIQUE NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
     )""")
+    db.execute("ALTER TABLE public.pilot_accounts ADD COLUMN IF NOT EXISTS plan text NOT NULL DEFAULT 'free' CHECK (plan IN ('free','pro'))")
     db.execute("""CREATE TABLE IF NOT EXISTS public.pilot_invites (
         id uuid PRIMARY KEY, label text NOT NULL, code_hash text NOT NULL UNIQUE,
         expires_at timestamptz NOT NULL, used_by uuid REFERENCES public.pilot_accounts(id)
@@ -35,7 +60,7 @@ def init_registry(db):
 
 def list_accounts(connect_public):
     with connect_public() as db, db.cursor(row_factory=dict_row) as c:
-        return c.execute("""SELECT id,display_name,schema_name,created_at
+        return c.execute("""SELECT id,display_name,schema_name,created_at,plan
             FROM public.pilot_accounts ORDER BY created_at,id""").fetchall()
 
 
@@ -67,7 +92,7 @@ def resolve_session(request,connect_public):
     if not 32 <= len(token) <= 100:
         return None
     with connect_public() as db, db.cursor(row_factory=dict_row) as c:
-        return c.execute("""SELECT a.id,a.display_name,a.schema_name
+        return c.execute("""SELECT a.id,a.display_name,a.schema_name,a.plan
             FROM public.pilot_sessions s JOIN public.pilot_accounts a ON a.id=s.account_id
             WHERE s.token_hash=%s AND s.expires_at>now()""",(digest(token),)).fetchone()
 
@@ -124,18 +149,18 @@ def pilot_router(connect_public, provision_schema):
             provision_schema(db,schema_name)
             c.execute("UPDATE public.pilot_invites SET used_by=%s WHERE id=%s",(account_id,row["id"]))
             issue_session(db,response,account_id,secure)
-        return {"id":account_id,"display_name":name,"recovery_key":recovery}
+        return {"id":account_id,"display_name":name,"recovery_key":recovery,"plan":"free","ai_daily_limit":FREE_DAILY_LIMIT}
 
     @router.post("/login")
     def login(payload: Login, request: Request, response: Response):
         secure=write_policy(request)
         with connect_public() as db, db.cursor(row_factory=dict_row) as c:
-            row=c.execute("""SELECT id,display_name FROM public.pilot_accounts WHERE recovery_hash=%s""",
+            row=c.execute("""SELECT id,display_name,plan FROM public.pilot_accounts WHERE recovery_hash=%s""",
                 (digest(payload.recovery_key),)).fetchone()
             if not row:
                 raise HTTPException(401,"登录密钥不正确")
             issue_session(db,response,row["id"],secure)
-        return row
+        return {"id":row["id"],"display_name":row["display_name"],**entitlement(row)}
 
     @router.get("/me")
     def me(request:Request,response:Response):
@@ -143,7 +168,7 @@ def pilot_router(connect_public, provision_schema):
         response.headers["Cache-Control"]="no-store"
         if not account:
             raise HTTPException(401,"请先登录",headers={"Cache-Control":"no-store"})
-        return {key:account[key] for key in ("id","display_name")}
+        return {**{key:account[key] for key in ("id","display_name")},**entitlement(account)}
 
     @router.post("/logout")
     def logout(request:Request,response:Response):

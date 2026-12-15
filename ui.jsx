@@ -84,9 +84,12 @@ function App({account, logout, onSessionLost}) {
     }
   }
   const stateGeneration = useRef(0);
-  function setRemaining(left) {
+  const [livePlan, updatePlan] = useState();
+  const plan = livePlan ?? account?.plan;
+  function setRemaining(data) {
     stateGeneration.current++;
-    set((current) => ({ ...current, left }));
+    set((current) => ({ ...current, left: data === null || typeof data === "number" ? data : data?.remaining }));
+    if (data?.plan === "free" || data?.plan === "pro") updatePlan(data.plan);
   }
   usePilotQuota(account, setRemaining);
   async function refresh() {
@@ -241,7 +244,7 @@ function App({account, logout, onSessionLost}) {
   }
   return (
     <main>
-      {account && <div className="pilot-user"><span>{account.display_name} · 试用账号</span><button onClick={logout}>退出登录</button></div>}
+      {account && <div className="pilot-user"><span>{account.display_name}{plan && <b className="pilot-plan" data-pro={plan==="pro"}>{plan==="pro" ? "Pro" : "Free"}</b>}</span><button onClick={logout}>退出登录</button></div>}
       <header>
         <AudioLines size={31} />
         <strong>回响笔记</strong>
@@ -347,9 +350,8 @@ function App({account, logout, onSessionLost}) {
             <small>⌘ + Enter 保存</small>
             <span />
             {data.left !== "—" && (
-              <span className="usage" aria-live="polite" title="生成摘要和待办成功计 1 次。录音、转写和手动保存不计；问便签等 AI 功能共用。">
-                <b>AI 整理 · 今天还能用 {data.left} 次</b>
-                <small>生成摘要和待办计 1 次，手动保存不扣</small>
+              <span className="usage" aria-live="polite">
+                <b>AI 整理 · {data.left === null ? "不限次数" : `今天还能用 ${data.left} 次`}</b>
               </span>
             )}
             <button
@@ -511,6 +513,7 @@ function App({account, logout, onSessionLost}) {
           remaining={data.left}
           key={selected}
           voiceItem={currentVoice}
+          voiceChanged={voiceChanged}
           account={account}
           note={current}
           entries={data.entries}

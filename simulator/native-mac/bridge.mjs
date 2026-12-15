@@ -1,14 +1,59 @@
-import { mkdir, readFile, writeFile, rename, unlink } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, rename, unlink, lstat, readdir, open } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { randomUUID, createHash } from 'node:crypto';
+import { join, isAbsolute } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+const ID = /^[a-f0-9-]{36}$/;
+const MAX_WAV = 2 * 1024 * 1024;
+
+async function openSpool(dir, origin, deviceHeaders) {
+  if(!isAbsolute(dir))throw Error('本机录音队列必须配置绝对路径');
+  await mkdir(dir,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e;});
+  const info=await lstat(dir);
+  if(!info.isDirectory()||info.uid!==process.getuid()||(info.mode&0o077))throw Error('本机录音队列必须为当前用户的私有目录');
+  // 账号/device key 更换不得把旧音频重传到新目标；文件名只包含单向摘要。
+  const prefix=createHash('sha256').update(origin+'\n'+(deviceHeaders['X-Echo-Device-Key']||'')).digest('hex').slice(0,32)+'-';
+  const file=id=>join(dir,prefix+id+'.json');
+  async function sync() {
+    const fd=await open(dir,'r');
+    try{await fd.sync();}finally{await fd.close();}
+  }
+  return {
+    async save(entry) {
+      const tmp=join(dir,'.partial-'+randomUUID());
+      try {
+        const fd=await open(tmp,'wx',0o600);
+        try{await fd.writeFile(JSON.stringify(entry));await fd.sync();}finally{await fd.close();}
+        await rename(tmp,file(entry.recording_id));await sync();
+      }finally{await unlink(tmp).catch(()=>{});}
+    },
+    async entries(){
+      const names=(await readdir(dir)).filter(n=>n.startsWith(prefix)&&n.endsWith('.json')&&ID.test(n.slice(prefix.length,-5))).sort();
+      const out=[];
+      for(const n of names){
+        try{
+          const fd=await open(join(dir,n),'r');
+          try{
+            if((await fd.stat()).size>MAX_WAV*2)continue;
+            const entry=JSON.parse(await fd.readFile('utf8'));
+            if(entry.recording_id!==n.slice(prefix.length,-5)||typeof entry.wav!=='string')continue;
+            out.push(entry);
+          }finally{await fd.close();}
+        }catch(e){if(e.code!=='ENOENT')console.warn('有一条本机录音暂不能读取，原文件保留。');}
+      }
+      return out.sort((a,b)=>String(a.captured).localeCompare(String(b.captured)));
+    },
+    async remove(id){await unlink(file(id));await sync();},
+  };
+}
+
 // 接收本机后端地址、私有工作目录与状态回调；返回按键事件及生命周期处理器。
-export async function nativeBridge({ origin, work, report, fixture, summarize, deviceHeaders = {} }) {
+export async function nativeBridge({ origin, work, report, fixture, summarize, deviceHeaders = {}, spoolDir, retryBaseMs=1000 }) {
   const dir=join(work,'native');
   await mkdir(dir,{mode:0o700});
   const clip=join(dir,'clip.wav');
+  const spool=spoolDir?await openSpool(spoolDir,origin,deviceHeaders):null;
   const bundle=join(process.env.HOME,'Library/Application Support/EchoDesk/Echo Desk Recorder.app');
   const status=async()=>readFile(join(dir,'status'),'utf8').catch(()=> 'permission');
   // 命令先写临时文件再改名，避免 Swift 读到写了一半的 START/STOP。
@@ -25,7 +70,8 @@ export async function nativeBridge({ origin, work, report, fixture, summarize, d
     if(!r.ok) throw Object.assign(Error(path+': '+r.status),{status:r.status});
     return r;
   }
-  let active, timer, job, closed=false, stage='mic_required';
+  let active, timer, job, uploadJob, retryTimer, closed=false, stage='mic_required';
+  const retries=new Map();
   const publish=async(state,id)=>{
     stage=state;
     await report(state,id);
@@ -42,13 +88,52 @@ export async function nativeBridge({ origin, work, report, fixture, summarize, d
   };
   // 空闲时才同步权限状态，不覆盖正在录音或处理中的状态。
   const ready=async()=>{
-    if(closed||active||job) return;
+    if(closed||active||job||uploadJob) return;
     const current=fixture?'ready':await status();
     if(['ready','saved'].includes(current)){
       if(stage==='mic_required'||stage==='disconnected') await publish('ready');
     } else if(stage!=='mic_required') await publish('mic_required');
   };
-  // 接到松手或超时时只建立一个处理任务；同一录音 ID 贯穿原音、转写和整理。
+  function retry(entry,error){
+    const temporary=error.name==='TimeoutError'||error instanceof TypeError||[408,425,502,503,504].includes(error.status)||
+      (Number.isInteger(error.status)&&error.status>=500);
+    const previous=retries.get(entry.recording_id)?.attempts||0;
+    const attempts=temporary?previous+1:4;
+    retries.set(entry.recording_id,{attempts,at:Date.now()+retryBaseMs*2**Math.min(previous,2)});
+  }
+  async function deliver(entry,wav) {
+    const meta={recording_id:entry.recording_id,captured:entry.captured};
+    try {
+      const row='/api/recordings/'+entry.recording_id;
+      await publish('saving',meta);
+      await request(row+'?captured='+encodeURIComponent(entry.captured),'PUT',wav,'audio/wav');
+      await publish('transcribing',meta);
+      if(!entry.transcript){
+        const {transcript}=await (await request('/api/audio','POST',wav,'audio/wav')).json();
+        if(!transcript?.trim())throw Error('没有识别出可整理的文字，原音已保留');
+        entry.transcript=transcript;
+        if(spool)await spool.save(entry);
+      }
+      await request(row+'/transcript','PUT',JSON.stringify({text:entry.transcript}),'application/json');
+      let result='saved';
+      if(entry.summarize){
+        await publish('summarizing',meta);
+        try{await request('/api/agent/execute','POST',JSON.stringify({id:entry.recording_id,text:entry.transcript}),'application/json');}
+        catch(e){if(e.status!==429)throw e;result='quota_exhausted';}
+      }
+      await publish(result,meta);
+      if(spool)await spool.remove(entry.recording_id);
+      retries.delete(entry.recording_id);
+      console.log('Mac 原生录音已同步',entry.recording_id);
+    }catch(e){
+      if(!closed){
+        retry(entry,e);
+        console.error(e.message);
+        await publish(e.status===429?'quota_exhausted':'error',meta).catch(()=>{});
+      }
+    }
+  }
+  // 停止后先耐久落盘，再尝试联系服务端。恢复时同一编号、时间、转写和授权不变。
   const stop=()=>{
     if(!active||job||closed) return;
     clearTimeout(timer);
@@ -57,36 +142,45 @@ export async function nativeBridge({ origin, work, report, fixture, summarize, d
     job=(async()=>{
       try {
         if(!fixture)await command('STOP');
-        await publish('saving',meta);
         if(!fixture&&!await wait('saved',45)) throw Error('Mac 未完成录音保存');
         const wav=await readFile(fixture||clip);
-        if(wav.length<3200 || wav.toString('ascii',0,4)!=='RIFF' || wav.toString('ascii',8,12)!=='WAVE')
+        if(wav.length<3200 || wav.length>MAX_WAV || wav.toString('ascii',0,4)!=='RIFF' || wav.toString('ascii',8,12)!=='WAVE')
           throw Error('录音为空或太短，请按住设备片刻后再松手');
-        const row='/api/recordings/'+meta.recording_id;
-        await request(row+'?captured='+encodeURIComponent(meta.captured),'PUT',wav,'audio/wav');
-        // 服务端接受原音后才移除原生助手的临时副本。
-        if(!fixture)await unlink(clip);
-        await publish('transcribing',meta);
-        const {transcript}=await (await request('/api/audio','POST',wav,'audio/wav')).json();
-        if(!transcript?.trim())throw Error('没有识别出可整理的文字，原音已保留');
-        await request(row+'/transcript','PUT',JSON.stringify({text:transcript}),'application/json');
-        if(summarize){
-          await publish('summarizing',meta);
-          await request('/api/agent/execute','POST',JSON.stringify({id:meta.recording_id,text:transcript}),'application/json');
+        const entry={...meta,summarize:!!summarize};
+        if(spool){
+          entry.wav=wav.toString('base64');
+          await spool.save(entry);
+          if(!fixture)await unlink(clip);
+          await publish('saving',meta).catch(()=>{});
+        }else{
+          await deliver(entry,wav);
+          if(!fixture&&!retries.has(entry.recording_id))await unlink(clip);
         }
-        await publish('saved',meta);
-        console.log('Mac 原生录音已同步',meta.recording_id);
-      } catch(e) {
-        if(!closed) {
-          console.error(e.message);
-          await publish(e.status===429?'quota_exhausted':'error',meta).catch(()=>{});
-        }
-      } finally {job=null;}
+      }catch(e){
+        if(!closed){console.error(e.message);await publish('error',meta).catch(()=>{});}
+      }finally{job=null;if(spool&&!closed)void resume();}
     })();
     return job;
   };
+  const resume=async()=>{
+    if(!spool||closed||active||job)return;
+    if(uploadJob)return uploadJob;
+    uploadJob=(async()=>{
+      for(const entry of await spool.entries()){
+        const state=retries.get(entry.recording_id);
+        if(closed||active)break;
+        if(state&&(state.at>Date.now()||state.attempts>=4))continue;
+        const wav=Buffer.from(entry.wav,'base64');
+        if(wav.length>=3200&&wav.length<=MAX_WAV&&wav.toString('ascii',0,4)==='RIFF'&&wav.toString('ascii',8,12)==='WAVE')
+          await deliver(entry,wav);
+        break; // 每轮至多一条，不长时间独占录音入口。
+      }
+    })().catch(()=>console.warn('本机录音队列暂不可用，已保留原文件。')).finally(()=>{uploadJob=null;});
+    return uploadJob;
+  };
+  if(spool){retryTimer=setInterval(()=>void resume(),retryBaseMs);retryTimer.unref();}
   return {
-    ready,
+    ready, resume,
     // 输入是板端的 START/STOP 行；真音从 Mac 收，不是从这条串口消息取得。
     async event(line){
       if(closed)return;
@@ -120,7 +214,10 @@ export async function nativeBridge({ origin, work, report, fixture, summarize, d
     async close(){
       closed=true;
       clearTimeout(timer);
+      clearInterval(retryTimer);
       aborter.abort();
+      await job?.catch(()=>{});
+      await uploadJob?.catch(()=>{});
       if(!fixture)await command('QUIT');
     },
   };

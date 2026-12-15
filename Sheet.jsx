@@ -59,6 +59,54 @@ export function VoiceDetails({ voice, body, account }) {
   </section>;
 }
 
+function OrganizeSavedVoice({voice, account, remaining, onChanged}) {
+  const [phase, setPhase] = useState("");
+  const [error, warn] = useState("");
+  const active = useRef(null);
+  useEffect(() => () => active.current?.abort(), []);
+  async function organize() {
+    if (active.current || remaining === 0) return;
+    const control = new AbortController();
+    active.current = control;
+    warn("");
+    const request = async (path, method, body, type) => {
+      const res = await fetch("/api/" + path, {method,body,cache:"no-store",signal:control.signal,
+        headers:{"X-Echo-Upload":"1","X-Echo-Account":account.id,...(type ? {"Content-Type":type} : {})}});
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw Error(typeof data.detail==="string" ? data.detail : "暂时无法整理，请重试。");
+      }
+      return res;
+    };
+    const path = "recordings/" + encodeURIComponent(voice.id);
+    try {
+      let transcript = voice.transcript;
+      if (!transcript) {
+        setPhase("正在转写…");
+        const audio = await (await request(path+"/audio","GET")).blob();
+        const reply = await (await request("audio","POST",audio,audio.type)).json();
+        transcript = reply.transcript?.trim();
+        if (!transcript) throw Error("没听清录音里的内容，原音仍可回放。");
+        await request(path+"/transcript","PUT",JSON.stringify({text:transcript}),"application/json");
+      }
+      setPhase("正在整理…");
+      await request("agent/execute","POST",JSON.stringify({id:voice.id,text:transcript}),"application/json");
+      onChanged();
+    } catch(e) {
+      if (!control.signal.aborted) {warn(e.message);onChanged();}
+    } finally {
+      if (active.current===control) active.current=null;
+      if (!control.signal.aborted) setPhase("");
+    }
+  }
+  return <div className="saved-voice-organize">
+    <button type="button" disabled={!!phase || remaining === 0} onClick={organize}>{phase || (error ? "重试整理" : "整理这条便签")}</button>
+    {phase && <small role="status">{phase}</small>}
+    {error && <p role="alert">{error}</p>}
+    {remaining === 0 && <small>今日整理次数已用完。原音仍可播放。</small>}
+  </div>;
+}
+
 export function Sheet({
   note,
   voiceItem,
@@ -73,6 +121,7 @@ export function Sheet({
   refresh,
   date,
   remaining,
+  voiceChanged,
 }) {
   const dialog = useRef(null);
   const voice = voiceItem || note?.voice;
@@ -121,6 +170,8 @@ export function Sheet({
           {voiceItem.todos?.length > 0 && <section className="voice-note-part"><h3>待办</h3><ul>{voiceItem.todos.map((todo,i)=><li key={i}>{todo}</li>)}</ul></section>}
           {voiceItem.audio_available && <VoiceDetails account={account} voice={{id:voiceItem.id,transcript:voiceItem.transcript}} body=""/>}
           {!voiceItem.audio_available && voiceItem.transcript && <details><summary>转写原文</summary><p>{voiceItem.transcript}</p></details>}
+          {account && voiceItem.from_device === false && voiceItem.audio_available && !voiceItem.summary &&
+            <OrganizeSavedVoice voice={voiceItem} account={account} remaining={remaining} onChanged={voiceChanged}/>}
           {voiceItem.stage === "error" && <p>处理未完成。{voiceItem.audio_available ? "可回放原音。" : "尚未收到原音。"}</p>}
           {voiceItem.stage === "quota_exhausted" && <p>今日整理次数已用完。</p>}
           {["saving","transcribing","summarizing"].includes(voiceItem.stage) && <p role="status">正在处理，完成后会显示在这里。</p>}

@@ -19,6 +19,12 @@ void main() {
       final root = Uri.parse(base!);
       expect(root.host, '127.0.0.1');
       expect(root.port, isNot(18778));
+      await tester.binding.setSurfaceSize(const Size(800, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final docs = await tester.runAsync(
+        () => Directory.systemTemp.createTemp('echo-pilot-loopback'),
+      );
+      addTearDown(() => docs!.delete(recursive: true));
       await HttpOverrides.runWithHttpOverrides(() async {
         Future<http.Response> post(
           String path,
@@ -56,7 +62,12 @@ void main() {
         final account = identity!['id'] as String;
         final key = identity['recovery_key'] as String;
         await tester.pumpWidget(
-          MaterialApp(home: PilotQuotaScreen(host: base)),
+          MaterialApp(
+            home: PilotQuotaScreen(
+              host: base,
+              documentsForTest: () async => docs!,
+            ),
+          ),
         );
         await tester.enterText(find.byType(TextField).first, key);
         await tester.tap(find.text('登录'));

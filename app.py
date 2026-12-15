@@ -165,9 +165,9 @@ app = FastAPI(lifespan=lifespan)
 app.include_router(router)
 app.include_router(recordings.routes(connect, pilot=PILOT_ENABLED))
 app.include_router(notes.routes(connect))
-app.include_router(make_agent_router(connect))
+app.include_router(make_agent_router(connect, pilot=PILOT_ENABLED))
 if PILOT_ENABLED:
-    from pilot_auth import init_registry, pilot_router, resolve_session, list_accounts, get_account, create_invite
+    from pilot_auth import init_registry, pilot_router, resolve_session, list_accounts, get_account, create_invite, PlanAdjustment, set_plan
     from pilot_devices import init_devices, device_router, resolve_device
     app.include_router(pilot_router(connect_public, provision_pilot_schema))
     app.include_router(device_router(connect_public))
@@ -186,6 +186,15 @@ if PILOT_ENABLED:
             return create_invite(connect_public, payload.get("label"), ttl_hours=payload.get("ttl_hours",72))
         except ValueError as e:
             raise HTTPException(422,str(e)) from None
+    @app.post("/api/admin/pilot-plan", include_in_schema=False)
+    def admin_plan(request: Request, payload: PlanAdjustment):
+        from agent_admin import authorized, HEADERS
+        authorized(request, data=True)
+        try:
+            account_id = UUID(request.headers.get("x-echo-account", ""))
+        except ValueError:
+            raise HTTPException(422,"请先选择用户",headers=HEADERS) from None
+        return JSONResponse(set_plan(connect_public, account_id, payload), headers=HEADERS)
     app.add_middleware(PilotBoundary)
 else:
     app.include_router(make_admin_router(connect))

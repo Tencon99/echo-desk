@@ -15,9 +15,9 @@ flutter run -d <模拟器编号>
 
 ## 两种启动模式
 
-不加试点参数时进入单用户模式，支持手机录音、离线录音队列及本机问答。使用 `--dart-define=ECHO_PILOT_MOBILE=true --dart-define=ECHO_URL=https://<试点地址>` 时进入邀请试用版，覆盖账户登录、设备录音详情与回放、手记、额度推送。试用版 App 暂不提供单用户 App 的手机录音、离线队列和问答入口。
+不加试点参数时进入单用户模式，支持手机录音、离线录音队列及本机问答。使用 `--dart-define=ECHO_PILOT_MOBILE=true --dart-define=ECHO_URL=https://<试点地址>` 时进入邀请试用版，覆盖账户登录、设备录音详情与回放、手记、额度推送。试用版 App 也支持手机本机录音与按账号保存队列；允许联网处理的录音会在 App 回到前台时续传。试用版的历史问答仍使用 Web，原来的单用户 App 不共享试用库。
 
-下文的本机录音与问答测试针对单用户模式。设备和额度测试应标明运行模式，不能把两套结果并成同一个 App 入口的通过项。
+下文较早的单用户录音与问答集成测试仍针对单用户模式。试用版板端录音走[本机仿真中继](../simulator/APP_RELAY.md)，需进入用同一个试用地址构建的 App。没有物理手机 BLE 配对，真机网络及 Android 运行需单独验收。
 
 ## 音频集成测试
 
@@ -52,3 +52,13 @@ flutter test -d <模拟器编号> --dart-define=ECHO_URL=http://127.0.0.1:8766 i
 真仿真联调：在隔离的板端音源服务启动后，给 iPhone 模拟器的测试传入对应 `--dart-define=ECHO_URL=http://127.0.0.1:18785`，运行 `integration_test/device_live_test.dart`。看到 `/tmp/echo-ios-live-ready` 后，按住仿真设备的录音按钮约 8 秒再松手。只使用板载样本，禁止替换为个人录音。测试读取新录音及播放器状态，不向服务写入数据。
 
 松手进入上传时，设备页立即显示一张「语音便签」，同一便签更新转写、整理、同步状态。音频可用时才能播放，详情分开显示摘要、待办和原文。新服务通过 /api/voice-notes 提供进行中或已保存的便签；旧版本返回 404 时仍可查看过去的录音。
+
+### 邀请制 App 与模拟录音
+
+试点版和默认本地版使用不同入口。运行试点版需传入 `--dart-define=ECHO_PILOT_MOBILE=true` 与 `--dart-define=ECHO_URL=https://<试点域名>`。
+
+- App 使用网页同账号的登录密钥。原生录音不经过浏览器；WAV 和队列按账号隔离。开启「联网后自动整理」后，网络恢复并回到 App 会重试。关闭开关只保存本机，也可为单条录音重新启用。不保证系统杀进程后持续录制或立即后台上传。
+- 额度用完仍能保存、播放及同步原音；已同意自动整理的录音在额度恢复后继续。重试复用原录音编号及已有转写。
+- 「本机模拟设备」只连接 [Wokwi 本机模拟桥](../simulator/APP_RELAY.md)，不是 BLE 或局域网设备。App 持久化 WAV 和队列后确认接收，再独立向账号后端同步。配对密钥仅保存在当前 App 进程，不会发送到试点后端。
+- 最近已播放的设备 WAV 可以从当前账号的 App 缓存回放。首次登录和其他设备的新数据仍需联网。
+- `flutter test test/pilot_capture_test.dart test/pilot_device_relay_test.dart test/quota_updates_test.dart` 无需付费服务。新增的 `test/pilot_relay_loopback_test.dart` 只用于隔离的实际后端（替换 ASR 和模型实现），不可指向线上。

@@ -1,47 +1,64 @@
-import { randomUUID } from 'node:crypto';
-// 创建一条串口消息处理函数；输入单行协议，向后端上传音频并报告处理阶段。
-export function boardAudio({origin,report,summarize=true}) {
-  let captured, chunks, id, len=0;
-  const status = (stage) => report(stage, id && captured ? {recording_id:id, captured} : null);
-  // 保存临时录音、转写和整理都走本机 HTTP；超时或错误交给同一条便签显示。
+import {randomUUID} from 'node:crypto';
+const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const frame = new RegExp('^ECHO/1 AUDIO (BEGIN|END)(?: ('+uuid+'))?$');
+// ACK is allowed only after the chosen upload/processing contract has succeeded.
+export function boardAudio({origin,report,summarize=true,ack=()=>{},deviceHeaders={}, defer=false,acceptClip}) {
+  let current, legacy, chain=Promise.resolve();
+  const processing=new Set();
   const req=async(path,method,body,mime)=>{
-    const r=await fetch(origin+path,{method,body,headers:{'X-Echo-Upload':'1','Content-Type':mime},signal:AbortSignal.timeout(240000)});
-    if(!r.ok)throw Error(path+': '+r.status);return r;
+    const r=await fetch(origin+path,{method,body,headers:{'X-Echo-Upload':'1','Content-Type':mime,...deviceHeaders},signal:AbortSignal.timeout(240000)});
+    if(!r.ok)throw Object.assign(Error(path+': '+r.status),{status:r.status});return r;
   };
-  return async line=>{
-    // 一次长按录音只分配一个 ID，后续上传、转写和整理都更新这条便签。
-    if(line==='ECHO/1 START'){id=randomUUID();captured=new Date().toISOString();await report('recording');}
-    if(line==='ECHO/1 STOP' && id)await status('saving');
-    // 模拟板通过串口分片发送 Base64；桥接只重组字节，不调用 Mac 麦克风。
-    if(line==='ECHO/1 AUDIO BEGIN'){chunks=[];len=0;}
-    if(chunks&&line.startsWith('ECHO/1 PCM ')){
-      const part=Buffer.from(line.slice(11),'base64');len+=part.length;
-      if(len>2*1024*1024){chunks=null;await status('error');return;}
-      chunks.push(part);
-    }
-    if(line==='ECHO/1 AUDIO END'&&chunks){
-      const wav=Buffer.concat(chunks);chunks=null;
-      try {
-        if(!id||!captured||wav.length<44||wav.toString('ascii',0,4)!=='RIFF'||wav.toString('ascii',8,12)!=='WAVE')throw Error('板端未返回有效音频');
-        // 原音先通过 HTTP 保存；之后即使转写失败或额度不足，仍有原音可回放。
-        const row='/api/recordings/'+id;
-        await req(row+'?captured='+encodeURIComponent(captured),'PUT',wav,'audio/wav');
-        if(summarize){
-          await status('transcribing');
-          const {transcript}=await (await req('/api/audio','POST',wav,'audio/wav')).json();
-          await req(row+'/transcript','PUT',JSON.stringify({text:transcript}),'application/json');
-          const quota = await (await req('/api/agent/quota','GET',undefined,'application/json')).json();
-          if (quota.remaining === 0) {
-            console.log('板端音频和转写已保存；今日摘要额度已用完',wav.length);
-            await status('quota_exhausted');
-            return;
-          }
+  async function upload({id,captured,chunks,persistent}) {
+    const status=state=>report(state,{recording_id:id,captured});
+    try {
+      const wav=Buffer.concat(chunks);
+      if(wav.length<44||wav.toString('ascii',0,4)!=='RIFF'||wav.toString('ascii',8,12)!=='WAVE')throw Error('板端未返回有效音频');
+      if(acceptClip){
+        if(!persistent)throw Error('App 中继需要支持持久录音 ID 的板端固件');
+        await acceptClip({id,captured,wav});
+        ack(id);
+        return;
+      }
+      const row='/api/recordings/'+id;
+      await status('saving');
+      await req(row+'?captured='+encodeURIComponent(captured),'PUT',wav,'audio/wav');
+      let end='saved';
+      if(summarize){
+        await status('transcribing');
+        const {transcript}=await (await req('/api/audio','POST',wav,'audio/wav')).json();
+        await req(row+'/transcript','PUT',JSON.stringify({text:transcript}),'application/json');
+        const quota=await (await req('/api/agent/quota','GET',undefined,'application/json')).json();
+        if(quota.remaining===0)end='quota_exhausted';
+        else{
           await status('summarizing');
-          await req('/api/agent/execute','POST',JSON.stringify({id,text:transcript}),'application/json');
+          try {await req('/api/agent/execute','POST',JSON.stringify({id,text:transcript}),'application/json');}
+          catch(error){if(error.status===429)end='quota_exhausted';else throw error;}
         }
-        console.log('板端通过串口传入音频，已同步并回读',wav.length);
-        await status('saved');
-      }catch(e){console.error(e.message);await status('error');}
+      }
+      if(persistent)ack(id);
+      await status(end);
+    }catch(error){console.error(error.message);await status('error').catch(()=>{});}
+  }
+  const capture = async line=>{
+    if(line==='ECHO/1 START'){legacy={id:randomUUID(),captured:new Date().toISOString()};await report('recording');}
+    if(line==='ECHO/1 STOP')await report('saving');
+    const marker=frame.exec(line);
+    if(marker?.[1]==='BEGIN'){
+      const id=marker[2]||legacy?.id;
+      current=id&&!processing.has(id)?{id,persistent:!!marker[2],captured:legacy?.captured||new Date().toISOString(),chunks:[],len:0}:null;
+    } else if(current&&line.startsWith('ECHO/1 PCM ')){
+      const part=Buffer.from(line.slice(11),'base64');current.len+=part.length;
+      if(current.len>2*1024*1024){current=null;return;}
+      current.chunks.push(part);
+    } else if(marker?.[1]==='END'&&current){
+      const clip=current;current=null;
+      if((marker[2]??null)!==(clip.persistent?clip.id:null))return;
+      processing.add(clip.id);
+      chain=chain.then(()=>upload(clip)).finally(()=>processing.delete(clip.id));
+      if(!defer)await chain;
     }
   };
+  capture.drain=()=>chain;
+  return capture;
 }

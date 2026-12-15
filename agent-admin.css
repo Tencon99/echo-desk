@@ -51,3 +51,5 @@ h1,h2,h3,p{margin:0}code,time{font-variant-numeric:tabular-nums}code{font-family
 .obs-account { grid-column: 1 / -1; padding: 14px 18px; border-bottom: 1px solid #334155; }
 .obs-account label { display: flex; align-items: center; gap: 12px; }
 .obs-account select { min-width: 0; max-width: 100%; padding: 8px; color: inherit; background: #182235; border: 1px solid #64748b; border-radius: 8px; }
+.obs-plan { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:13px; margin:10px 0; }
+.obs-plan select { padding:6px 9px; border-radius:8px; border:1px solid #dbe3f0; background:white; color:inherit; }

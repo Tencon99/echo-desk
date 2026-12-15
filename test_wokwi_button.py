@@ -5,7 +5,7 @@ import sys
 import types
 
 
-def test_hold_release_and_bounce(monkeypatch):
+def test_hold_release_and_bounce(monkeypatch, tmp_path):
     now = 0
     class TestDone(Exception):
         pass
@@ -26,6 +26,13 @@ def test_hold_release_and_bounce(monkeypatch):
         now += duration
         if now > 600:
             raise TestDone
+    fake_os = types.SimpleNamespace(
+        mkdir=lambda name: (tmp_path / name.lstrip("/")).mkdir(),
+        listdir=lambda name: [p.name for p in (tmp_path / name.lstrip("/")).iterdir()],
+    )
+    fake_poll = types.SimpleNamespace(register=lambda *_: None, poll=lambda *_: [])
+    monkeypatch.setitem(sys.modules,"os",fake_os)
+    monkeypatch.setitem(sys.modules,"select",types.SimpleNamespace(poll=lambda:fake_poll,POLLIN=1))
     monkeypatch.setitem(sys.modules,"machine",types.SimpleNamespace(Pin=Pin))
     monkeypatch.setitem(sys.modules,"time",types.SimpleNamespace(
         ticks_ms=lambda: now,ticks_diff=lambda a,b:a-b,ticks_add=lambda a,b:a+b,sleep_ms=sleep_ms))
@@ -35,7 +42,7 @@ def test_hold_release_and_bounce(monkeypatch):
     output=io.StringIO()
     with contextlib.redirect_stdout(output):
         try:
-            exec(Path("simulator/micropython/main.py").read_text(), {"print": signal})
+            exec(Path("simulator/micropython/main.py").read_text(), {"print": signal, "open": lambda name, mode: open(tmp_path / name.lstrip("/"), mode)})
         except TestDone:
             pass
     assert [event for _,event in seen] == ["ECHO/1 READY","ECHO/1 START","ECHO/1 STOP","ECHO/1 START","ECHO/1 STOP"]
@@ -48,13 +55,19 @@ def test_board_samples_only_actual_recording_interval(tmp_path):
     import io
     import struct
     import wave
+    import os
+    from types import SimpleNamespace
     fixture = tmp_path / "mic.wav"
     with wave.open(str(fixture), "wb") as audio:
         audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
         audio.writeframes(b"\x01\x02" * 8000 * 5)
     node = next(n for n in ast.parse(Path("simulator/micropython/main.py").read_text()).body
                 if isinstance(n, ast.ClassDef) and n.name == "SimulatedMic")
-    ctx = {"pack": struct.pack, "unpack": struct.unpack, "b2a_base64": __import__("binascii").b2a_base64,
+    (tmp_path / "outbox").mkdir()
+    confined = lambda name: tmp_path / name.lstrip("/")
+    local_os = SimpleNamespace(urandom=os.urandom, rename=lambda a,b: os.rename(confined(a),confined(b)),
+                               remove=lambda a: os.remove(confined(a)), listdir=lambda a: os.listdir(confined(a)))
+    ctx = {"os": local_os, "hexlify": __import__("binascii").hexlify, "pack": struct.pack, "unpack": struct.unpack, "b2a_base64": __import__("binascii").b2a_base64,
            "open": lambda name, mode: open(tmp_path / name.lstrip("/"), mode)}
     exec(compile(ast.Module(body=[node], type_ignores=[]), "board", "exec"), ctx)
     for seconds in (2, 7):
@@ -62,11 +75,19 @@ def test_board_samples_only_actual_recording_interval(tmp_path):
         m.start()
         for t in range(0, seconds * 1000 + 1, 20):
             m.sample_until(t)
+        rid = m.save()
+        assert m.pending() == [rid]
+        assert not (tmp_path / "take.pcm").exists()
+        restored = ctx["SimulatedMic"]()
         sink = io.StringIO()
         with contextlib.redirect_stdout(sink):
-            m.send()
+            restored.send(rid)
+        restored.ack("unknown")
+        assert restored.pending() == [rid]
+        restored.ack(rid)
+        assert restored.pending() == []
         lines = sink.getvalue().splitlines()
-        assert lines[0] == "ECHO/1 AUDIO BEGIN" and lines[-1] == "ECHO/1 AUDIO END"
+        assert lines[0] == "ECHO/1 AUDIO BEGIN " + rid and lines[-1] == "ECHO/1 AUDIO END " + rid
         assert max(map(len, lines)) <= 600
         with wave.open(io.BytesIO(b"".join(base64.b64decode(line[11:]) for line in lines[1:-1]))) as result:
             assert result.getnframes() == seconds * 8000

@@ -81,10 +81,11 @@ def make_admin_router(connect, *, pilot_accounts=None, pilot_connect=None, pilot
     @router.get("/api/admin/accounts", include_in_schema=False)
     def accounts(req: Request):
         authorized(req, data=True)
+        from pilot_auth import entitlement
         rows = pilot_accounts() if pilot_accounts else []
         return JSONResponse({
             "pilot": pilot_accounts is not None,
-            "accounts": [{"id": str(row["id"]), "display_name": row["display_name"]} for row in rows],
+            "accounts": [{"id": str(row["id"]), "display_name": row["display_name"], **entitlement(row)} for row in rows],
         }, headers=HEADERS)
 
     @router.get("/admin/agent", include_in_schema=False)
@@ -126,11 +127,17 @@ def make_admin_router(connect, *, pilot_accounts=None, pilot_connect=None, pilot
         if not data: data["events"]=row["progress"] or []
         return JSONResponse(redact({"state":"expired" if row["state"]=="running" and row["expired"] else row["state"],**data}),headers=HEADERS)
 
+    def public_quota(db, quota_view):
+        quota = quota_view(db)
+        if pilot_accounts is None:
+            quota.pop("plan", None)
+        return quota
+
     @router.get("/api/admin/agent-quota", include_in_schema=False, dependencies=[Depends(quota_operator)])
     def read_quota(req: Request):
         from agent_runner import admin_history, quota_view
         with select_db(req) as db:
-            return JSONResponse({**quota_view(db), "history": admin_history(db)}, headers=HEADERS)
+            return JSONResponse({**public_quota(db, quota_view), "history": admin_history(db)}, headers=HEADERS)
 
     @router.post("/api/admin/agent-quota", include_in_schema=False, dependencies=[Depends(quota_operator)])
     def write_quota(payload: QuotaAdjustment, req: Request):
@@ -143,6 +150,6 @@ def make_admin_router(connect, *, pilot_accounts=None, pilot_connect=None, pilot
                 adjust_quota(db,payload.id,payload.action,payload.amount,reason)
             except HTTPException as exc:
                 raise HTTPException(exc.status_code,exc.detail,headers=HEADERS) from exc
-            return JSONResponse({**quota_view(db), "history": admin_history(db)}, headers=HEADERS)
+            return JSONResponse({**public_quota(db, quota_view), "history": admin_history(db)}, headers=HEADERS)
 
     return router

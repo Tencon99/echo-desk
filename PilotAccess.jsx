@@ -153,8 +153,8 @@ export function usePilotQuota(account, update) {
     const controller = new AbortController();
     let stream, timer, reading = false;
     const apply = data => {
-      if (!controller.signal.aborted && Number.isInteger(data?.remaining) && data.remaining >= 0)
-        latest.current(data.remaining);
+      if (!controller.signal.aborted && ((Number.isInteger(data?.remaining) && data.remaining >= 0) || (data?.plan === "pro" && data.remaining === null)))
+        latest.current(data);
     };
     const read = async () => {
       if (controller.signal.aborted || reading) return;

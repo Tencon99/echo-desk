@@ -14,9 +14,9 @@ async function get(key,suffix="",signal,account="") {
   if(!reply.ok)throw Error(data.detail||"暂时无法读取记录");
   return data;
 }
-function Quota({token,account,label}){
+function Quota({token,account,label,plan,onPlanChanged}){
   const [q,show]=useState(null),[reason,note]=useState(""),[amount,units]=useState("5"),
-    [pending,setPending]=useState(null),[err,fail]=useState(""),[saving,setSaving]=useState(false);
+    [pending,setPending]=useState(null),[err,fail]=useState(""),[saving,setSaving]=useState(false),[planBusy,setPlanBusy]=useState(false);
   async function api(body,signal){
     const res=await fetch("/api/admin/agent-quota",{
       method:body?"POST":"GET",headers:{...adminHeaders(token,account),...(body?{"Content-Type":"application/json"}:{})},
@@ -24,6 +24,20 @@ function Quota({token,account,label}){
     const data=await res.json();
     if(!res.ok)throw Error(typeof data.detail==="string"?data.detail:"额度操作失败，请检查输入");
     return data;
+  }
+  async function changePlan(next) {
+    if (!account || planBusy || saving || pending || !next || next===plan) return;
+    setPlanBusy(true); fail("");
+    try {
+      const res=await fetch("/api/admin/pilot-plan",{method:"POST",cache:"no-store",
+        headers:{...adminHeaders(token,account),"Content-Type":"application/json"},
+        body:JSON.stringify({plan:next})});
+      const data=await res.json();
+      if (!res.ok) throw Error(typeof data.detail==="string"?data.detail:"暂时无法更新方案");
+      onPlanChanged(next);
+      show(await api());
+    } catch(e) { fail(e.message); }
+    finally { setPlanBusy(false); }
   }
   function refresh(){
     api().then(data=>{show(data);fail("");}).catch(e=>fail(e.message));
@@ -51,14 +65,19 @@ function Quota({token,account,label}){
       <button type="button" onClick={refresh} disabled={saving}>刷新</button></div>
     {err&&<p role="alert" className="obs-alert">{err}</p>}
     {q&&<>
+      {account && plan && <label className="obs-plan">用户方案
+        <select value={plan} disabled={planBusy||saving||!!pending} onChange={e=>void changePlan(e.target.value)}>
+          <option value="free">Free</option><option value="pro">Pro</option>
+        </select>
+      </label>}
       <dl className="obs-quota-metrics">{[["可用",q.remaining],["已用",q.used],["处理中",q.reserved],["补发",q.granted]].map(([label,value])=>
-        <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-      <div className="obs-quota-controls">
+        <div key={label}><dt>{label}</dt><dd>{value === null && label==="可用" ? "不限" : value}</dd></div>)}</dl>
+      {q.remaining !== null && <div className="obs-quota-controls">
         <label>调整原因<input maxLength={150} value={reason} disabled={!!pending} onChange={e=>note(e.target.value)} placeholder="请勿填写敏感信息"/></label>
         <label>补发次数<input type="number" min="1" max="25" value={amount} disabled={!!pending} onChange={e=>units(e.target.value)}/></label>
         <button type="button" disabled={!reason.trim()||!!pending} onClick={()=>confirm("grant")}>补发</button>
         <button type="button" disabled={!reason.trim()||!!pending} onClick={()=>confirm("reset")}>恢复今日默认</button>
-      </div>
+      </div>}
       {pending&&<div className="obs-quota-confirm" role="group" aria-label="确认额度调整">
         <span>{pending.action==="grant"?`为今天补发 ${pending.amount} 次？`:`恢复基础 ${q.base} 次，清零今日已用和补发次数；运行历史与处理中请求保留。确认？`}</span>
         <button type="button" disabled={saving} onClick={()=>setPending(null)}>取消</button>
@@ -142,7 +161,9 @@ function App(){
         </button>)}</div>
       </nav>
       <section className="obs-main">
-        {(!pilot||account)&&<Quota key={account||"demo"} token={key} account={account} label={accountName}/>}
+        {(!pilot||account)&&<Quota key={account||"demo"} token={key} account={account} label={accountName}
+          plan={accounts.find(a=>a.id===account)?.plan}
+          onPlanChanged={plan=>setAccounts(list=>list.map(a=>a.id===account?{...a,plan}:a))}/>}
         <div className="obs-title"><div><small>OBSERVABILITY / AGENT</small><h1>运行追踪</h1>{selected&&<code>{selected}</code>}</div>
           {run?.id===selected&&indicator(run.state)}</div>
         {selected&&run?.id===selected?<AgentRunDetails key={selected} run={run}/>:

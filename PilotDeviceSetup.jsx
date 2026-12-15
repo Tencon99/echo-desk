@@ -58,10 +58,15 @@ export default function PilotDeviceSetup({status, close, recordings, date, onRef
           </div>
         </div>
       </div>
-      {!online && <p className="pilot-device-help">在 Mac 的 VS Code 打开并运行 Wokwi，保持仿真页面开启。检测到设备后会自动连接。</p>}
+      {!online && status && !status.unavailable && <p className="pilot-device-help">{status.capture==="hardware"
+        ? "请确认设备已开机并联网。恢复后会自动重连。"
+        : "请启动 Wokwi 模拟器。检测到设备后会自动连接。"}</p>}
       {online && status?.state === "mic_required" && !board &&
-        <p className="pilot-device-help">首次录音请先在 Mac 录音助手启用麦克风。网页不需要麦克风权限。</p>}
-      {online && status?.state !== "mic_required" &&
+        <p className="pilot-device-help">请先在 Mac 录音助手启用麦克风。</p>}
+      {status?.state === "error" && <div className="pilot-device-help" role="alert">
+        这次同步没完成。请检查设备连接，再刷新状态。
+      </div>}
+      {online && !["mic_required","error","quota_exhausted"].includes(status?.state) &&
         <p className="pilot-device-help">按住蓝色按钮{board ? "开始录音" : "说话"}，松手后录音会自动同步到便签。</p>}
       <section className="pilot-device-library" aria-label="设备录音">
         <h3>设备录音 <small>{recordings.length} 条</small></h3>
@@ -76,12 +81,13 @@ export default function PilotDeviceSetup({status, close, recordings, date, onRef
                 disabled={busy} onClick={() => { setError("");setRemove(null);setExpanded(open ? null : item.id); }}>
                 <i className="device-recording-icon"><AudioLines size={18} aria-hidden="true"/></i>
                 <span className="device-recording-label"><b>{title}</b>
-                {item.captured && <small>{date(item.captured)}</small>}</span>
+                {item.captured && <small>{date(item.captured)}</small>}
+                {item.stage !== "saved" && phases[item.stage] && <small>{phases[item.stage]}</small>}</span>
                 <ChevronDown className="device-recording-chevron" size={16} aria-hidden="true"/>
               </button>
               <div className="device-recording-content" id={detailId} hidden={!open}>
                 {open && <>
-                  <VoiceDetails voice={{id:item.id}} account={account}/>
+                  {item.audio_available && <VoiceDetails voice={{id:item.id}} account={account}/>}
                   {item.summary && <section className="device-recording-text"><h4>摘要</h4><p>{item.summary}</p></section>}
                   {item.transcript && <details className="device-recording-transcript">
                     <summary>转写原文</summary><p>{item.transcript}</p>

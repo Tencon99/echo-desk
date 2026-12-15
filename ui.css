@@ -906,3 +906,6 @@ header .pilot-device-trigger small[data-online="true"] { background:#dff5e8; col
 .knowledge-history ul { list-style:none; padding:0; margin:0; display:grid; gap:3px; }
 .knowledge-history li { min-width:0; }
 .knowledge .knowledge-history li button { padding:7px 10px; width:100%; word-break:break-word; white-space:normal; }
+.pilot-plan{display:inline-block;margin-inline-start:7px;padding:2px 7px;border-radius:99px;font-size:11px;color:#48536d;background:#eef1f6;font-weight:700}
+.pilot-plan[data-pro=true]{color:#315298;background:#e8efff}
+.saved-voice-organize{display:grid;gap:6px;justify-items:start;margin:8px 0}

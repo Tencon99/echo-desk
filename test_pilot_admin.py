@@ -44,7 +44,7 @@ def test_admin_quota_and_trace_are_isolated(tmp_path, monkeypatch):
                         '{"summary":"first only"}')""", (run, uuid4()))
         app = FastAPI()
         app.include_router(make_admin_router(
-            fallback, pilot_accounts=lambda: [{"id": uid, "display_name": name, "secret": "hidden"}
+            fallback, pilot_accounts=lambda: [{"id": uid, "display_name": name, "plan": "free", "secret": "hidden"}
                                               for uid, name in schemas.items()],
             pilot_connect=scoped))
         with TestClient(app) as client:
@@ -52,7 +52,7 @@ def test_admin_quota_and_trace_are_isolated(tmp_path, monkeypatch):
             r = "/api/admin/agent-runs"
             assert client.get("/api/admin/accounts").status_code == 401
             assert client.get("/api/admin/accounts", headers=base).json() == {
-                "pilot": True, "accounts": [{"id": str(uid), "display_name": name}
+                "pilot": True, "accounts": [{"id": str(uid), "display_name": name, "plan": "free", "ai_daily_limit": 10}
                                             for uid, name in schemas.items()]}
             assert client.get(q, headers=base).status_code == 422
             assert client.get(q, headers={**base,"X-Echo-Account":"not-a-uuid"}).status_code == 422

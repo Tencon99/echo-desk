@@ -33,6 +33,8 @@ def init_recordings(db):
 def migrate_recording_deletions(db):
     # 保留设备任务的删除标记；原文件和生成的便签仍从业务表移除。
     db.execute("ALTER TABLE board_voice_jobs ADD COLUMN IF NOT EXISTS deleted_at timestamptz")
+    db.execute("ALTER TABLE recordings ADD COLUMN IF NOT EXISTS source text")
+    db.execute("CREATE TABLE IF NOT EXISTS deleted_app_relays (id uuid PRIMARY KEY)")
 
 
 
@@ -193,7 +195,7 @@ def routes(connect, pilot=False):
         with connect() as db:
             rows = db.execute("""SELECT coalesce(j.id,r.id) AS id, r.mime,
                 coalesce(j.captured,r.captured) AS captured, r.id IS NOT NULL AS audio_available,
-                j.id IS NOT NULL AS from_device,
+                j.id IS NOT NULL AS from_device, r.source,
                 r.transcript, a.result->>'summary' AS summary, a.result->'todos' AS todos,
                 CASE WHEN a.id IS NOT NULL THEN 'saved'
                      WHEN j.stage IN ('saving','transcribing','summarizing')
@@ -213,32 +215,39 @@ def routes(connect, pilot=False):
     def listing(request: Request):
         guard(request)
         with connect() as db:
-            rows = db.execute("""SELECT r.id,r.mime,r.captured,r.transcript,
+            rows = db.execute("""SELECT r.id,r.mime,r.captured,r.transcript,r.source,
                 a.result->>'summary' AS summary, a.result->'todos' AS todos, a.result->'ids' AS ids
                 FROM recordings r LEFT JOIN agent_runs a ON a.id=r.id AND a.state='done'
                 ORDER BY r.captured DESC""").fetchall()
         return JSONResponse(jsonable_encoder(rows), headers={"Cache-Control": "no-store"})
 
-    def persist(rec_id, content, mime, captured, device_only):
+    def persist(rec_id, content, mime, captured, device_only, source):
         with connect() as db:
             if pilot:
                 lock_recording(db, rec_id)
             job = db.execute("SELECT deleted_at FROM board_voice_jobs WHERE id=%s FOR UPDATE",(rec_id,)).fetchone()
             if job and job["deleted_at"]:
                 raise HTTPException(410,"这条设备录音已删除")
+            if pilot and db.execute("SELECT 1 FROM deleted_app_relays WHERE id=%s", (rec_id,)).fetchone():
+                raise HTTPException(410,"这条设备导入的录音已删除")
             if pilot and (job is not None) != device_only:
                 raise HTTPException(403,"录音来源不对应")
-            if db.execute("""INSERT INTO recordings(id,mime,audio,captured)
-                VALUES(%s,%s,%s,%s) ON CONFLICT(id) DO NOTHING""", (rec_id,mime,content,captured)).rowcount:
+            if db.execute("""INSERT INTO recordings(id,mime,audio,captured,source)
+                VALUES(%s,%s,%s,%s,%s) ON CONFLICT(id) DO NOTHING""", (rec_id,mime,content,captured,source)).rowcount:
                 return
-            match = db.execute("SELECT mime=%s AND audio=%s AS same FROM recordings WHERE id=%s",
-                               (mime,content,rec_id)).fetchone()
+            match = db.execute("SELECT mime=%s AND audio=%s AND source IS NOT DISTINCT FROM %s AS same FROM recordings WHERE id=%s",
+                               (mime,content,source,rec_id)).fetchone()
             if not match or not match["same"]:
                 raise HTTPException(409, "同一录音编号已有其他内容")
 
     @router.put("/api/recordings/{rec_id}")
-    async def upload(rec_id: UUID, captured: datetime, request: Request):
+    async def upload(rec_id: UUID, captured: datetime, request: Request, source: Literal["simulator_relay"] | None = None):
         guard(request)
+        device_only = getattr(request.state, "echo_device", False)
+        # App 声明的导入来源只用于展示，绝不提升为设备凭据或设备任务。
+        if source and (not pilot or device_only):
+            raise HTTPException(403, "此来源只用于试用版 App 导入")
+
         mime = request.headers.get("content-type", "").split(";", 1)[0].lower()
         if mime not in MIMES or captured.tzinfo is None:
             raise HTTPException(415, "不支持的音频格式")
@@ -249,7 +258,7 @@ def routes(connect, pilot=False):
             buf.extend(chunk)
         if not buf:
             raise HTTPException(422, "未收到录音")
-        await run_in_threadpool(persist, rec_id, bytes(buf), mime, captured, getattr(request.state, "echo_device", False))
+        await run_in_threadpool(persist, rec_id, bytes(buf), mime, captured, device_only, source)
         return {"synced": True}
 
     @router.get("/api/recordings/{rec_id}/audio")
@@ -280,9 +289,20 @@ def routes(connect, pilot=False):
         return {"synced": True}
 
     @router.delete("/api/recordings/{rec_id}")
-    def remove(rec_id: UUID, request: Request, source: Literal["device"] | None = None):
+    def remove(rec_id: UUID, request: Request, source: Literal["device", "simulator_relay"] | None = None):
         guard(request)
         with connect() as db:
+            if pilot and source == "simulator_relay":
+                from agent_runner import QUOTA_LOCK
+                db.execute(QUOTA_LOCK)
+                lock_recording(db, rec_id)
+                if db.execute("SELECT 1 FROM deleted_app_relays WHERE id=%s", (rec_id,)).fetchone():
+                    return Response(status_code=204)
+                match = db.execute("SELECT source FROM recordings WHERE id=%s", (rec_id,)).fetchone()
+                if not match or match["source"] != source:
+                    raise HTTPException(404, "找不到这条设备导入的录音")
+                if db.execute("SELECT 1 FROM agent_runs WHERE id=%s AND state='running' AND lease>now()", (rec_id,)).fetchone():
+                    raise HTTPException(409, "这条录音还在处理中，完成后再删除")
             if pilot and source == "device":
                 # 与 Agent 的额度锁顺序一致，避免正在处理的录音被删到一半。
                 from agent_runner import QUOTA_LOCK
@@ -309,6 +329,11 @@ def routes(connect, pilot=False):
                     db.execute("DELETE FROM entries WHERE tool='note' AND id=ANY(%s)", (generated,))
                 db.execute("UPDATE board_voice_jobs SET deleted_at=now() WHERE id=%s", (rec_id,))
             else:
+                if pilot:
+                    lock_recording(db, rec_id)
+                    db.execute("""INSERT INTO deleted_app_relays(id)
+                        SELECT id FROM recordings WHERE id=%s AND source='simulator_relay'
+                        ON CONFLICT DO NOTHING""", (rec_id,))
                 db.execute("DELETE FROM board_voice_jobs WHERE id=%s AND deleted_at IS NULL", (rec_id,))
             db.execute("DELETE FROM recordings WHERE id=%s", (rec_id,))
         return Response(status_code=204)

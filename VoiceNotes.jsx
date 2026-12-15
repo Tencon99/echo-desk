@@ -58,6 +58,7 @@ export function VoiceCard({ item, entry, change, date, enabled, open }) {
   return <article className={"row note-card voice-card"+(entry?.pinned?" pinned":"")} data-voice-id={item.id} data-stage={item.stage}>
     <CardOpen label={preview} open={() => open(item.id)} />
     <div className="meta"><AudioLines size={16} aria-hidden="true"/> 语音便签
+      {item.source === "simulator_relay" && <span className="note-topic">设备导入</span>}
       {entry?.topic && <span className="note-topic">{entry.topic}</span>}
       <span className="meta-spacer"/>
       {entry && <PinButton note={entry} change={change}/>}

@@ -1,5 +1,8 @@
 from machine import Pin
-from binascii import b2a_base64
+from binascii import b2a_base64, hexlify
+import os
+import sys
+from select import poll, POLLIN
 from struct import pack, unpack
 from time import ticks_ms, ticks_diff, ticks_add, sleep_ms
 
@@ -53,27 +56,57 @@ class SimulatedMic:
             self.take.write(fragment + b"\0" * (length - len(fragment)))
             self.count += length
 
-    # 松手后封装 WAV，分片通过串口输出；BEGIN/END 标定一条录音的边界。
-    def send(self):
+    # 先把完整 WAV 原子更名进入 LittleFS 队列；没有连接也能在板端完成保存。
+    def save(self):
         if not self.take:
             return
         self.take.close()
         self.source.close()
         self.take = self.source = None
+        rid = hexlify(os.urandom(16)).decode()
+        rid = rid[:8]+"-"+rid[8:12]+"-4"+rid[13:16]+"-8"+rid[17:20]+"-"+rid[20:]
         header = pack("<4sI4s4sIHHIIHH4sI", b"RIFF", self.count+36, b"WAVE", b"fmt ", 16, 1, 1,
                       8000, 16000, 2, 16, b"data", self.count)
-        print("ECHO/1 AUDIO BEGIN")
-        print("ECHO/1 PCM " + b2a_base64(header).decode().strip())
-        with open("/take.pcm", "rb") as clip:
+        with open("/take.pcm", "rb") as clip, open("/outbox/partial", "wb") as wav:
+            wav.write(header)
+            while True:
+                chunk = clip.read(384)
+                if not chunk:
+                    break
+                wav.write(chunk)
+        os.rename("/outbox/partial", "/outbox/" + rid + ".wav")
+        os.remove("/take.pcm")
+        return rid
+
+    def pending(self):
+        return sorted(name[:-4] for name in os.listdir("/outbox")
+                      if len(name) == 40 and name.endswith(".wav"))
+
+    def send(self, rid):
+        print("ECHO/1 AUDIO BEGIN " + rid)
+        with open("/outbox/" + rid + ".wav", "rb") as clip:
             while True:
                 chunk = clip.read(384)
                 if not chunk:
                     break
                 print("ECHO/1 PCM " + b2a_base64(chunk).decode().strip())
-        print("ECHO/1 AUDIO END")
+        print("ECHO/1 AUDIO END " + rid)
+
+    def ack(self, rid):
+        if rid in self.pending():
+            os.remove("/outbox/" + rid + ".wav")
 
 
 mic = SimulatedMic()
+try:
+    os.mkdir("/outbox")
+except OSError:
+    pass
+commands = poll()
+commands.register(sys.stdin, POLLIN)
+incoming = ""
+last_send = ticks_add(ticks_ms(), -8000)
+queue_cursor = 0
 
 
 print("ECHO/1 READY")
@@ -94,7 +127,7 @@ while True:
     if raw != button_stable and ticks_diff(now, button_changed) >= 25:
         button_stable = raw
         # Push-to-talk: press and hold to record; release to submit once.
-        if raw == 0 and not recording:
+        if raw == 0 and not recording and len(mic.pending()) < 4:
             recording = True
             started = now
             mic.start()
@@ -110,5 +143,26 @@ while True:
         print("ECHO/1 " + event)
         # STOP 先通知桥接切换状态，再发送这一段采样的数据。
     if event == "STOP":
-            mic.send()
+        try:
+            mic.save()
+            last_send = ticks_add(now, -8000)
+        except OSError:
+            print("ECHO/1 STORAGE ERROR")
+    # 消费有限长度的 ACK；严格匹配持久队列中已有的 ID 后才删除。
+    for _ in range(128):
+        if not commands.poll(0):
+            break
+        ch = sys.stdin.read(1)
+        if ch in ("\n", "\r"):
+            if incoming.startswith("ECHO/1 ACK "):
+                mic.ack(incoming[11:])
+            incoming = ""
+        elif ch and len(incoming) < 64:
+            incoming += ch
+    if not recording and ticks_diff(now, last_send) >= 8000:
+        last_send = now
+        pending = mic.pending()
+        if pending:
+            mic.send(pending[queue_cursor % len(pending)])
+            queue_cursor += 1
     sleep_ms(2)
