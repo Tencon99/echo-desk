@@ -2,7 +2,7 @@
 
 回响是一个语音便签 Demo：按住仿真设备说话，松手后上传，网页和手机可以查看同一条便签、回放原音，并看到转写、摘要和待办。没有实物时可用板载合成音源；真实硬件、蓝牙配对和生产部署不在这次验收范围内。
 
-[如何运行](#如何运行单用户) · [架构与关键取舍](#架构与关键取舍) · [功能验证](#功能验证)
+[界面预览](#界面预览) · [如何运行](#如何运行单用户) · [架构与关键取舍](#架构与关键取舍) · [功能验证](#功能验证)
 
 [需求与验收](docs/PRD.md) · [开发记录和回滚](docs/工程记录.md)
 
@@ -17,6 +17,32 @@
 | 邀请试用 | 账号隔离、设备便签、个人额度、网页跨设备操作；不等于 Flutter 单人模式的全部功能。 |
 
 从[硬件说明的板载音源章节](docs/HARDWARE.md#板端模拟音频不调用-mac-或浏览器的麦克风)开始。无 Wokwi 授权时先运行自动回归；脚本回放不能代替实际点击仿真板。App 两种模式的入口见[移动端说明](mobile/README.md)。
+
+## 界面预览
+
+### Web · 录音与便签
+
+![回响笔记网页工作台：录音、手动笔记与便签列表](docs/screenshots/web-workspace.png)
+
+| 语音便签详情：原音、转写、摘要与待办 | 设备面板：等待 Wokwi 仿真器连接 |
+| :---: | :---: |
+| [![语音便签详情](docs/screenshots/web-voice-note.png)](docs/screenshots/web-voice-note.png) | [![设备面板](docs/screenshots/web-device.png)](docs/screenshots/web-device.png) |
+
+### 执行后台 · Agent 运行追踪
+
+![执行后台显示 Free 额度可用 9 次、已用 1 次，以及保存便签和创建待办两项工具的实际执行](docs/screenshots/admin-agent-trace.png)
+
+### Flutter App · iPhone 模拟器
+
+| 语音与文字工作台 | 已同步的设备录音 |
+| :---: | :---: |
+| <a href="docs/screenshots/app-workspace.png"><img src="docs/screenshots/app-workspace.png" alt="Flutter App 首页和录音入口" width="230"></a> | <a href="docs/screenshots/app-device-recordings.png"><img src="docs/screenshots/app-device-recordings.png" alt="Flutter App 中的设备录音列表" width="258"></a> |
+
+### Wokwi · ESP32 仿真录制
+
+![Wokwi 中的 ESP32 仿真板：蓝色录音按钮与点亮的状态灯](docs/screenshots/wokwi-recording.png)
+
+App 与硬件图为模拟器界面示例，不代表实体设备或真实蓝牙验收。
 
 ## 如何运行（单用户）
 
